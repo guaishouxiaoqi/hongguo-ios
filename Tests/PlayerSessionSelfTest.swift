@@ -79,9 +79,17 @@ enum PublicEpisodeSource { struct Failure: Error {} }
 @MainActor final class ProgressivePlayback {
     let asset: AVURLAsset
     static var openStreams = 0
+    static var openedEpisodes = [String]()
+    static var unavailableEpisodeID: String?
+    static var unavailableAttemptsRemaining = 0
     var source: Self { self }
     private init(url: URL) { asset = AVURLAsset(url: url); Self.openStreams += 1 }
-    static func open(track: VideoTrack, episodeID: String, progress: (String, Double) -> Void = { _, _ in }) -> ProgressivePlayback {
+    static func open(track: VideoTrack, episodeID: String, progress: (String, Double) -> Void = { _, _ in }) throws -> ProgressivePlayback {
+        openedEpisodes.append(episodeID)
+        if unavailableEpisodeID == episodeID, unavailableAttemptsRemaining > 0 {
+            unavailableAttemptsRemaining -= 1
+            throw MediaError.unavailable
+        }
         progress("", 1)
         return ProgressivePlayback(url: track.url)
     }
@@ -263,6 +271,29 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         pip.stop()
         try await until("stream releases") { ProgressivePlayback.openStreams == 0 }
         print("PASS PiP queue with inline surface detached, no full-file preload, autoplay disabled")
+
+        app.autoNext = true
+        ProgressivePlayback.openedEpisodes = []
+        ProgressivePlayback.unavailableEpisodeID = "2"
+        ProgressivePlayback.unavailableAttemptsRemaining = 1
+        let refresh = PlayerSession(request: PlaybackRequest(detail: detail), app: app)
+        refresh.start()
+        try await until("refresh source item") { refresh.player?.currentItem != nil }
+        let refreshPlayer = refresh.player as! AVQueuePlayer
+        refresh.surfaceDisplayChanged(true)
+        try await until("refresh source playing") { refresh.rendered && refresh.isPlaying }
+        let endedItem = refreshPlayer.currentItem!
+        let priorNextLookups = DramaAPI.shared.requests.filter { $0 == "2" }.count
+        NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: endedItem)
+        try await until("automatic next after unavailable range") {
+            refresh.index == 1 && refresh.rendered && refresh.isPlaying && refresh.error == nil
+        }
+        precondition(DramaAPI.shared.requests.filter { $0 == "2" }.count == priorNextLookups + 2)
+        precondition(ProgressivePlayback.openedEpisodes == ["1", "2", "2"])
+        ProgressivePlayback.unavailableEpisodeID = nil
+        refresh.stop()
+        try await until("refreshed stream releases") { ProgressivePlayback.openStreams == 0 && MediaPreparer.shared.pins == 0 }
+        print("PASS automatic-next refreshes an unavailable progressive track once")
 
         app.autoNext = true
         app.preloadNext = true

@@ -306,7 +306,7 @@ final class PlayerSession: ObservableObject {
                     actualDefinition = requestedQuality
                     usedRecommendation = true
                 } else {
-                    let track: VideoTrack
+                    var track: VideoTrack
                     if let source, let preloaded = await withTaskCancellationHandler(operation: {
                         try? await source.value
                     }, onCancel: { source.cancel() }) {
@@ -316,17 +316,29 @@ final class PlayerSession: ObservableObject {
                         track = try await DramaAPI.shared.track(episodeID: nextEpisode.id, seriesID: seriesID, quality: requestedQuality)
                     }
                     try Task.checkCancellation()
-                    actualDefinition = track.definition
                     if let url = try await MediaPreparer.shared.cachedPlayback(track: track, episodeID: nextEpisode.id) {
                         await MediaPreparer.shared.pin(url)
                         guard let self, self.playID == ticket, !self.stopped, !Task.isCancelled else { await MediaPreparer.shared.unpin(url); return }
                         newURL = url
                         self.progress = 1
                         item = AVPlayerItem(url: url)
+                        actualDefinition = track.definition
                     } else {
-                        let stream = try await ProgressivePlayback.open(track: track, episodeID: nextEpisode.id) { [weak self] name, fraction in
+                        let reportProgress: @Sendable (String, Double) -> Void = { [weak self] name, fraction in
                             Task { @MainActor in guard let self, self.playID == ticket, !self.stopped else { return }; self.stage = name; self.progress = fraction.isFinite ? min(max(fraction, 0), 1) : 0 }
                         }
+                        let stream: ProgressivePlayback
+                        do {
+                            stream = try await ProgressivePlayback.open(track: track, episodeID: nextEpisode.id, progress: reportProgress)
+                        } catch MediaError.unavailable {
+                            // A Range refusal can be tied to a stale signed media URL. Resolve one fresh
+                            // track instead of retrying the same URL or downloading the whole episode.
+                            try Task.checkCancellation()
+                            track = try await DramaAPI.shared.track(episodeID: nextEpisode.id, seriesID: seriesID, quality: requestedQuality)
+                            try Task.checkCancellation()
+                            stream = try await ProgressivePlayback.open(track: track, episodeID: nextEpisode.id, progress: reportProgress)
+                        }
+                        actualDefinition = track.definition
                         guard let self, self.playID == ticket, !self.stopped, !Task.isCancelled else { stream.close(); return }
                         newStream = stream
                         item = AVPlayerItem(asset: stream.asset)

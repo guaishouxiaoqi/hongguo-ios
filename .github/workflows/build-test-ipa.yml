@@ -1,0 +1,50 @@
+name: Build unsigned iOS test IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hongguo-ios-test-ipa
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Run playback regression tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/test-player-session.sh
+          bash scripts/test-progressive.sh
+
+      - name: Build and verify unsigned iPhone IPA
+        run: bash scripts/build-unsigned.sh
+
+      - name: Upload unsigned IPA and checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: hongguo-ios-unsigned-ipa
+          path: |
+            dist/*.ipa
+            dist/*.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Preserve build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hongguo-ios-build-log
+          path: build/release-build.log
+          if-no-files-found: ignore
+          retention-days: 7

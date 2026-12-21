@@ -556,7 +556,7 @@ enum PublicEpisodeSource { struct Failure: Error {} }
 
         let recent = RecentFeedPreviews()
         let track = VideoTrack(url: api.movie, spadeA: "", encrypted: false, definition: quality)
-        let stream = ProgressivePlayback.open(track: track, episodeID: "2")
+        let stream = try ProgressivePlayback.open(track: track, episodeID: "2")
         recent.remember(detail.drama, owner: nil, quality: quality, resume: saved,
                         source: FeedSource(detail: detail, episodeID: "2", stream: stream, file: nil), position: 4, ended: false)
         stream.resident = false
@@ -691,9 +691,9 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         precondition(advances.count == 1 && preview.ended && preview.paused)
     }
 
-    private static func makeFeedMedia(episodeID: String, quality: String, movie: URL) -> FeedPlaybackMedia {
+    private static func makeFeedMedia(episodeID: String, quality: String, movie: URL) throws -> FeedPlaybackMedia {
         let track = VideoTrack(url: movie, spadeA: "", encrypted: false, definition: quality)
-        let stream = ProgressivePlayback.open(track: track, episodeID: episodeID)
+        let stream = try ProgressivePlayback.open(track: track, episodeID: episodeID)
         let item = AVPlayerItem(asset: stream.asset)
         let player = AVQueuePlayer(items: [item])
         player.actionAtItemEnd = .pause
@@ -706,7 +706,7 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         app.preloadNext = false
         app.autoNext = false
         let requests = DramaAPI.shared.requests
-        let media = makeFeedMedia(episodeID: "2", quality: app.playbackQuality, movie: movie)
+        let media = try makeFeedMedia(episodeID: "2", quality: app.playbackQuality, movie: movie)
         try await until("feed item ready") { media.item.status == .readyToPlay }
         let start = CMTime(seconds: 2.5, preferredTimescale: 600)
         let positioned = await media.player.seek(to: start, toleranceBefore: .zero, toleranceAfter: .zero)
@@ -772,7 +772,7 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         app.preloadNext = false
         app.autoNext = false
         for (episodeID, quality) in [("1", app.playbackQuality), ("2", "720p")] {
-            let media = makeFeedMedia(episodeID: episodeID, quality: quality, movie: movie)
+            let media = try makeFeedMedia(episodeID: episodeID, quality: quality, movie: movie)
             try await until("mismatched feed item ready") { media.item.status == .readyToPlay }
             let handoff = FeedPlaybackHandoff(media: media) { _, _ in false }
             let requests = DramaAPI.shared.requests

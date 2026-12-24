@@ -32,6 +32,10 @@ struct ProgressUploadPreference {
 }
 
 enum AccountRecovery {
+    static func networkJustBecameAvailable(from previous: Bool?, to available: Bool) -> Bool {
+        available && previous == false
+    }
+
     static func canRetryAfterReconnect(_ error: Error) -> Bool {
         guard let network = error as? URLError else { return false }
         switch network.code {
@@ -39,5 +43,15 @@ enum AccountRecovery {
              .dnsLookupFailed, .timedOut, .dataNotAllowed, .internationalRoamingOff: return true
         default: return false
         }
+    }
+
+    static func uploadFailureDetail(_ error: Error) -> String {
+        if let network = error as? URLError {
+            return "网络请求错误 \(network.code.rawValue)：\(network.localizedDescription)"
+        }
+        if let localized = error as? LocalizedError, let detail = localized.errorDescription, !detail.isEmpty {
+            return detail
+        }
+        return error.localizedDescription
     }
 }

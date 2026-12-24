@@ -208,9 +208,10 @@ final class AccountService: ObservableObject {
         guard available != networkAvailable else { return }
         let previous = networkAvailable
         networkAvailable = available
-        guard available, previous == false else { return }
+        guard AccountRecovery.networkJustBecameAvailable(from: previous, to: available) else { return }
         networkRevision += 1
         retryOnlineIfNeeded()
+        if appActive && progressUploadsEnabled && authenticated { scheduleUploads(force: true) }
     }
 
     private func retryOnlineIfNeeded() {
@@ -500,7 +501,7 @@ final class AccountService: ObservableObject {
     }
 
     func isFavorite(_ drama: Drama) -> Bool { favorites.contains { $0.id == drama.id } }
-    func resumePendingUploads() { scheduleUploads(force: false) }
+    func resumePendingUploads() { scheduleUploads(force: networkAvailable != false) }
     /// Called only for the current player after a displayed frame; never scans local history.
     func observePlayback(drama: Drama, episode: Episode, position: Double, duration: Double, token: UUID, force: Bool) {
         guard progressUploadsEnabled, authenticated, token == generation, position.isFinite, duration.isFinite,
@@ -534,7 +535,9 @@ final class AccountService: ObservableObject {
             defer {
                 if ticket == self.generation && epoch == self.uploadEpoch {
                     self.uploadTask = nil; self.uploadWaiting = false
-                    if !failed && !self.pendingProgress.isEmpty { self.scheduleUploads(force: self.forceUploadPending) }
+                    if self.pendingProgress.isEmpty { self.forceUploadPending = false }
+                    else if self.forceUploadPending { self.scheduleUploads(force: true) }
+                    else if !failed { self.scheduleUploads(force: false) }
                 }
             }
             if !sendNow {
@@ -562,7 +565,12 @@ final class AccountService: ObservableObject {
                 } catch {
                     failed = true
                     guard !Task.isCancelled, ticket == self.generation, epoch == self.uploadEpoch else { return }
-                    if !self.handleExpired(error) { self.message = "进度已保留，待联网后继续同步。" }
+                    if !self.handleExpired(error) {
+                        let detail = AccountRecovery.uploadFailureDetail(error)
+                        let retry = AccountRecovery.canRetryAfterReconnect(error)
+                            ? "网络恢复后会自动重试" : "下次播放或重新打开应用时会重试"
+                        self.message = "云端进度同步失败：\(detail)。进度仍保存在本机；\(retry)。"
+                    }
                     return
                 }
             }

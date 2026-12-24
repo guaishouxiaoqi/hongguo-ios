@@ -81,10 +81,17 @@ struct ReservationRecoverySelfTest {
         precondition(!prefs.enabled(for: ""))
         defaults.set(true, forKey: "account.progressUploadsEnabled")
         precondition(!prefs.restore(savedOwner: nil) && !prefs.restore(savedOwner: "third"))
-        precondition(AccountRecovery.canRetryAfterReconnect(URLError(.notConnectedToInternet)))
+        precondition(!AccountRecovery.networkJustBecameAvailable(from: nil, to: true))
+        precondition(!AccountRecovery.networkJustBecameAvailable(from: true, to: true))
+        precondition(AccountRecovery.networkJustBecameAvailable(from: false, to: true))
+        let offlineError = URLError(.notConnectedToInternet)
+        precondition(AccountRecovery.canRetryAfterReconnect(offlineError))
+        precondition(AccountRecovery.uploadFailureDetail(offlineError).contains(String(offlineError.code.rawValue)))
         precondition(AccountRecovery.canRetryAfterReconnect(URLError(.timedOut)))
         precondition(!AccountRecovery.canRetryAfterReconnect(URLError(.cancelled)))
         precondition(!AccountRecovery.canRetryAfterReconnect(HGError.message("账号失效")))
+        let serverError = HGError.message("账号服务暂时不可用（HTTP 503）")
+        precondition(AccountRecovery.uploadFailureDetail(serverError) == "账号服务暂时不可用（HTTP 503）")
         print("Local reservations, account-scoped sync and recovery checks passed")
     }
 }

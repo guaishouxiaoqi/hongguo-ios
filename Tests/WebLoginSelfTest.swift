@@ -346,6 +346,36 @@ struct WebLoginSelfTest {
         }; pass()
         let preservedBytes = try Data(contentsOf: identityFile)
         try check(preservedBytes == storedBytes, "device-store-keychain-failure-preserves-file"); pass()
+        let recoveryFile = storeDirectory.appendingPathComponent("identity-v2.enc")
+        let recoveryKey = SymmetricKey(size: .bits256)
+        let recoveryIdentity = AccountDeviceIdentity(deviceID: "replacement-device", installID: "replacement-install",
+                                                     profile: deviceIdentity.profile, appDeviceCookie: deviceIdentity.appDeviceCookie)
+        let missingKeyStore = AccountDeviceStore(file: identityFile) { _ in throw HGError.keychainItemNotFound(-25300) }
+        let recoveryStore = AccountDeviceStore(file: recoveryFile) { _ in recoveryKey }
+        let recoveryRegistration = TestRegistration(identity: recoveryIdentity)
+        let recoveredIdentity = try await missingKeyStore.identity(recoveringWith: recoveryStore) {
+            try await recoveryRegistration.issue()
+        }
+        let preservedLegacyBytes = try Data(contentsOf: identityFile)
+        let recoveryBytes = try Data(contentsOf: recoveryFile)
+        let recoveryAttempts = await recoveryRegistration.attempts
+        try check(recoveredIdentity == recoveryIdentity && preservedLegacyBytes == storedBytes &&
+                  recoveryBytes.range(of: Data(recoveryIdentity.deviceID.utf8)) == nil && recoveryAttempts == 1,
+                  "device-store-missing-key-parallel-recovery-preserves-legacy"); pass()
+        let reloadedRecoveryIdentity = try await missingKeyStore.identity(recoveringWith: recoveryStore) {
+            throw HGError.message("unexpected recovery registration")
+        }
+        let recoveryAttemptsAfterReload = await recoveryRegistration.attempts
+        try check(reloadedRecoveryIdentity == recoveryIdentity && recoveryAttemptsAfterReload == 1,
+                  "device-store-recovery-identity-reused"); pass()
+        let stillLockedStore = AccountDeviceStore(file: identityFile) { _ in throw HGError.message("账号安全存储暂不可用") }
+        try await fails("device-store-does-not-mask-other-keychain-errors", containing: "账号安全存储暂不可用") {
+            _ = try await stillLockedStore.identity(recoveringWith: recoveryStore) {
+                throw HGError.message("unexpected recovery registration")
+            }
+        }; pass()
+        try check(HGError.keychainItemNotFound(-25300).localizedDescription.contains("-25300"),
+                  "keychain-missing-status-visible"); pass()
         let unavailableStore = AccountDeviceStore(file: storeDirectory.appendingPathComponent("locked.enc")) {
             _ in throw HGError.message("账号安全存储暂不可用")
         }

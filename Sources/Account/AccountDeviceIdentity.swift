@@ -74,6 +74,16 @@ actor AccountDeviceStore {
         return try await task.value
     }
 
+    func identity(recoveringWith recoveryStore: AccountDeviceStore,
+                  register: @escaping @Sendable () async throws -> AccountDeviceIdentity) async throws -> AccountDeviceIdentity {
+        do {
+            return try await identity(register: register)
+        } catch HGError.keychainItemNotFound(let status) {
+            NSLog("AccountDeviceStore: legacy device key missing (OSStatus: \(status)); retaining the old archive and using separate v2 storage")
+            return try await recoveryStore.identity(register: register)
+        }
+    }
+
     private func load() throws -> AccountDeviceIdentity? {
         let encrypted: Data
         do { encrypted = try Data(contentsOf: file) }
@@ -127,7 +137,12 @@ enum AccountStorageKey {
             }
             return SymmetricKey(data: bytes)
         }
-        guard create, status == errSecItemNotFound else {
+        if status == errSecItemNotFound {
+            guard create else {
+                NSLog("AccountStorageKey: SecItemCopyMatching could not find the existing key (OSStatus: \(status))")
+                throw HGError.keychainItemNotFound(status)
+            }
+        } else {
             NSLog("AccountStorageKey: SecItemCopyMatching failed (OSStatus: \(status))")
             throw HGError.message("账号安全存储暂不可用（Keychain OSStatus: \(status)）")
         }

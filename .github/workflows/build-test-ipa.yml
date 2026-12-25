@@ -27,6 +27,9 @@ jobs:
           bash scripts/test-player-session.sh
           bash scripts/test-progressive.sh
 
+      - name: Run account and device-identity regressions
+        run: bash scripts/test-account-rules.sh
+
       - name: Build and verify unsigned iPhone IPA
         run: bash scripts/build-unsigned.sh
 

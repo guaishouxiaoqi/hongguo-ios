@@ -491,8 +491,12 @@ struct FilterGroup: Identifiable, Sendable {
 
 enum HGError: LocalizedError {
     case message(String)
+    case keychainItemNotFound(Int32)
     var errorDescription: String? {
-        switch self { case .message(let message): return message }
+        switch self {
+        case .message(let message): return message
+        case .keychainItemNotFound(let status): return "账号安全存储暂不可用（Keychain OSStatus: \(status)）"
+        }
     }
 }
 

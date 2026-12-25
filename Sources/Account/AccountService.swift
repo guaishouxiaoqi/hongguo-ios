@@ -90,6 +90,10 @@ final class AccountService: ObservableObject {
         file: AccountVault.url.deletingLastPathComponent().appendingPathComponent("AccountDevice/identity-v1.enc"),
         key: { try AccountStorageKey.key(service: "com.ooiua.hongguo.ios.account-device-key", create: $0) }
     )
+    private static let smsDeviceRecoveryStore = AccountDeviceStore(
+        file: AccountVault.url.deletingLastPathComponent().appendingPathComponent("AccountDevice/identity-v2.enc"),
+        key: { try AccountStorageKey.key(service: "com.ooiua.hongguo.ios.account-device-key-v2", create: $0) }
+    )
     static let website = URL(string: "https://hongguoduanju.com")!
     static let desktopUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"
     private static let reservationPageSize = 20
@@ -249,11 +253,12 @@ final class AccountService: ObservableObject {
 
     static func smsDevice() async throws -> AccountDeviceIdentity {
         let session = AccountTransport.shared.session
-        return try await smsDeviceStore.identity {
+        let register: @Sendable () async throws -> AccountDeviceIdentity = {
             let identity = try await PlaybackRegistration.registerAccount(session: session)
             return AccountDeviceIdentity(deviceID: identity.deviceID, installID: identity.installID,
                                          profile: identity.profile, appDeviceCookie: identity.appDeviceCookie)
         }
+        return try await smsDeviceStore.identity(recoveringWith: smsDeviceRecoveryStore, register: register)
     }
 
     func importCredentials(_ candidate: AccountCredentials) async {

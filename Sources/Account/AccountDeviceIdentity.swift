@@ -120,18 +120,34 @@ enum AccountStorageKey {
         read[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
         let status = SecItemCopyMatching(read as CFDictionary, &result)
-        if status == errSecSuccess, let bytes = result as? Data, bytes.count == 32 { return SymmetricKey(data: bytes) }
-        guard create, status == errSecItemNotFound else { throw HGError.message("账号安全存储暂不可用") }
+        if status == errSecSuccess {
+            guard let bytes = result as? Data, bytes.count == 32 else {
+                NSLog("AccountStorageKey: SecItemCopyMatching returned an invalid key payload")
+                throw HGError.message("账号安全存储暂不可用（Keychain 密钥数据格式异常）")
+            }
+            return SymmetricKey(data: bytes)
+        }
+        guard create, status == errSecItemNotFound else {
+            NSLog("AccountStorageKey: SecItemCopyMatching failed (OSStatus: \(status))")
+            throw HGError.message("账号安全存储暂不可用（Keychain OSStatus: \(status)）")
+        }
         let key = SymmetricKey(size: .bits256)
         var add = query
         add[kSecValueData as String] = key.withUnsafeBytes { Data($0) }
         add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        guard SecItemAdd(add as CFDictionary, nil) == errSecSuccess else { throw HGError.message("账号加密密钥保存失败") }
+        let addStatus = SecItemAdd(add as CFDictionary, nil)
+        guard addStatus == errSecSuccess else {
+            NSLog("AccountStorageKey: SecItemAdd failed (OSStatus: \(addStatus))")
+            throw HGError.message("账号加密密钥保存失败（Keychain OSStatus: \(addStatus)）")
+        }
         return key
     }
 
     static func clear(service: String) throws {
         let result = SecItemDelete(query(service: service) as CFDictionary)
-        guard result == errSecSuccess || result == errSecItemNotFound else { throw HGError.message("账号密钥清理失败") }
+        guard result == errSecSuccess || result == errSecItemNotFound else {
+            NSLog("AccountStorageKey: SecItemDelete failed (OSStatus: \(result))")
+            throw HGError.message("账号密钥清理失败（Keychain OSStatus: \(result)）")
+        }
     }
 }

@@ -7,6 +7,9 @@ mkdir -p build/tests
 build/tests/account-rules
 /usr/bin/swiftc Sources/Core/Models.swift Sources/Networking/ProtocolJSON.swift Sources/Account/AccountRules.swift Tests/AccountMetadataSelfTest.swift -o build/tests/account-metadata
 build/tests/account-metadata
+/usr/bin/swiftc Sources/Core/Models.swift Sources/Networking/ProtocolJSON.swift \
+    Sources/Account/AccountRecovery.swift Tests/AccountThrottleSelfTest.swift -o build/tests/account-throttle
+build/tests/account-throttle
 /usr/bin/swiftc Sources/Core/Models.swift Sources/Core/HGCrypto.swift \
     Sources/Networking/ProtocolJSON.swift Sources/Networking/ProtocolSigner.swift \
     Sources/Account/AccountRules.swift Sources/Account/AccountDeviceIdentity.swift \

@@ -141,6 +141,9 @@ final class AccountService: ObservableObject {
     private var uploadWaiting = false
     private var forceUploadPending = false
     private var lastUpload = Date.distantPast
+    /// Server throttling (code 100) deadline; uploads wait until it passes.
+    private var uploadCooldownUntil = Date.distantPast
+    private var uploadCooldownTask: Task<Void,Never>?
     private var initialVerifyDone = false
     private var initialVerifyWaiters: [UUID: AsyncStream<Void>.Continuation] = [:]
     private var session: URLSession { AccountTransport.shared.session }
@@ -523,6 +526,13 @@ final class AccountService: ObservableObject {
     }
     private func scheduleUploads(force: Bool) {
         guard progressUploadsEnabled, authenticated, !pendingProgress.isEmpty else { return }
+        // Server throttling (code 100): keep progress locally and wait out the
+        // cooldown instead of retrying into the ban window.
+        if Date() < uploadCooldownUntil {
+            forceUploadPending = forceUploadPending || force
+            scheduleCooldownRetry()
+            return
+        }
         if force {
             forceUploadPending = true
             if uploadWaiting { cancelUploads(keepForce: true) }
@@ -549,6 +559,10 @@ final class AccountService: ObservableObject {
                 let delay = max(0, 15 - Date().timeIntervalSince(self.lastUpload))
                 if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
             }
+            if Date() < self.uploadCooldownUntil {
+                self.scheduleCooldownRetry()
+                return
+            }
             guard !Task.isCancelled, ticket == self.generation, epoch == self.uploadEpoch, self.authenticated else { return }
             self.uploadWaiting = false
             guard let candidate = self.credentials else { return }
@@ -571,14 +585,36 @@ final class AccountService: ObservableObject {
                     failed = true
                     guard !Task.isCancelled, ticket == self.generation, epoch == self.uploadEpoch else { return }
                     if !self.handleExpired(error) {
-                        let detail = AccountRecovery.uploadFailureDetail(error)
-                        let retry = AccountRecovery.canRetryAfterReconnect(error)
-                            ? "网络恢复后会自动重试" : "下次播放或重新打开应用时会重试"
-                        self.message = "云端进度同步失败：\(detail)。进度仍保存在本机；\(retry)。"
+                        if let failure = error as? AccountFailure, failure.isThrottled {
+                            let seconds = failure.throttleSeconds ?? AccountRecovery.uploadThrottleDefaultSeconds
+                            self.uploadCooldownUntil = Date().addingTimeInterval(TimeInterval(seconds))
+                            self.message = "云端进度同步暂时受限：服务端限流（错误码 100），约 \(seconds) 秒后自动重试。进度仍保存在本机。"
+                            self.scheduleCooldownRetry()
+                        } else {
+                            let detail = AccountRecovery.uploadFailureDetail(error)
+                            let retry = AccountRecovery.canRetryAfterReconnect(error)
+                                ? "网络恢复后会自动重试" : "下次播放或重新打开应用时会重试"
+                            self.message = "云端进度同步失败：\(detail)。进度仍保存在本机；\(retry)。"
+                        }
                     }
                     return
                 }
             }
+        }
+    }
+    /// Retries pending uploads once the server throttle window has passed.
+    private func scheduleCooldownRetry() {
+        guard uploadCooldownTask == nil, Date() < uploadCooldownUntil else { return }
+        let ticket = generation
+        let until = uploadCooldownUntil
+        uploadCooldownTask = Task { [weak self] in
+            guard let self else { return }
+            let delay = until.timeIntervalSinceNow
+            if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
+            self.uploadCooldownTask = nil
+            guard ticket == self.generation, self.authenticated, self.progressUploadsEnabled,
+                  !self.pendingProgress.isEmpty, Date() >= self.uploadCooldownUntil else { return }
+            self.scheduleUploads(force: true)
         }
     }
     private func cancelUploads(keepForce: Bool = false) {
@@ -808,7 +844,10 @@ final class AccountService: ObservableObject {
         let json = try ProtocolJSON.object(bytes)
         guard json["code"] != nil else { throw HGError.message("账号服务数据格式发生变化") }
         let code = ProtocolJSON.integer(json["code"])
-        guard code == 0 else { throw AccountFailure(expired: code == 1003, code: code) }
+        guard code == 0 else {
+            throw AccountFailure(expired: code == 1003, code: code,
+                                 throttleSeconds: AccountRecovery.uploadThrottleSeconds(in: json))
+        }
         return (json,response)
     }
 
@@ -1040,6 +1079,7 @@ final class AccountService: ObservableObject {
     }
     private func expire() {
         cancelUploads(); pendingProgress = [:]
+        uploadCooldownUntil = .distantPast; uploadCooldownTask?.cancel(); uploadCooldownTask = nil
         generation = UUID(); AccountTransport.shared.cancelAndReset()
         credentials = nil; authenticated = false; busy = false; state = "登录已过期"
         waitingForNetwork = false; progressUploadsEnabled = false
@@ -1057,7 +1097,19 @@ final class AccountService: ObservableObject {
 private struct AccountFailure: LocalizedError {
     let expired: Bool
     let code: Int
-    var errorDescription: String? { expired ? "登录会话已失效，请重新登录。" : "账号验证未完成（错误码 \(code)），请稍后重试。" }
+    /// Server-provided `min_ban_time` in seconds for throttled writes (code 100).
+    let throttleSeconds: Int?
+    init(expired: Bool, code: Int, throttleSeconds: Int? = nil) {
+        self.expired = expired; self.code = code; self.throttleSeconds = throttleSeconds
+    }
+    /// Code 100 on write endpoints means the server is throttling progress
+    /// uploads, not that the login session expired (that is code 1003).
+    var isThrottled: Bool { code == 100 && !expired }
+    var errorDescription: String? {
+        if expired { return "登录会话已失效，请重新登录。" }
+        if isThrottled { return "云端同步过于频繁，暂时被限流（错误码 100），进度仍保存在本机。" }
+        return "账号验证未完成（错误码 \(code)），请稍后重试。"
+    }
 }
 
 extension AccountService {

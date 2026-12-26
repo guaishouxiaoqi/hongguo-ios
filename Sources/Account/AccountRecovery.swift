@@ -36,6 +36,27 @@ enum AccountRecovery {
         available && previous == false
     }
 
+    /// Default wait when a throttled (code 100) response carries no ban time.
+    static let uploadThrottleDefaultSeconds = 90
+
+    /// Extracts the server throttle window from a code-100 response: prefers
+    /// `data.min_ban_time`, falls back to a `min_ban_time` mention in the
+    /// message, clamps to 30...600 seconds, and defaults to 90 seconds.
+    /// Returns nil for any other business code.
+    static func uploadThrottleSeconds(in json: [String: Any]) -> Int? {
+        guard ProtocolJSON.integer(json["code"]) == 100 else { return nil }
+        var seconds = ProtocolJSON.integer(ProtocolJSON.dictionary(json["data"])["min_ban_time"])
+        if seconds <= 0 {
+            let message = ProtocolJSON.text(json["message"]) + ProtocolJSON.text(json["msg"])
+            if let match = message.range(of: #"min_ban_time"?\s*[:=]\s*(\d+)"#, options: .regularExpression) {
+                let digits = message[match].filter { $0.isNumber }
+                seconds = Int(digits) ?? 0
+            }
+        }
+        guard seconds > 0 else { return uploadThrottleDefaultSeconds }
+        return min(max(seconds, 30), 600)
+    }
+
     static func canRetryAfterReconnect(_ error: Error) -> Bool {
         guard let network = error as? URLError else { return false }
         switch network.code {

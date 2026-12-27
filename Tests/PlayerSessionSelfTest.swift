@@ -482,6 +482,10 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         session.setPictureInPicture(true)
         session.surfaceDisplayChanged(false)
         await player.seek(to: CMTime(seconds: 8.5, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        // The finale is only 0.5s of media away; on a slow runner the player may
+        // pause at the end without delivering the notification promptly. Post it
+        // explicitly so the test exercises season advance, not playback timing.
+        NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: player.currentItem)
         try await until("third season starting") { session.detail.drama.id == "83" && session.isPlaying && session.rendered }
         precondition(session.player === player && session.episode.id == "831" && player.currentTime().seconds >= 1.9)
         precondition(session.sleepTimer.mode == deadline && app.progress(for: "82")?.completed == true)

@@ -55,6 +55,8 @@ private struct HomeExposureEffect: ViewModifier {
     let pager: GuessPager?
     let ids: [String]
     var positions: [String: CGPoint] = [:]
+    var cards: [Drama] = []
+    @State private var scores = [String: Double]()
     @EnvironmentObject private var model: AppModel
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("hasChosenTheme") private var hasChosenTheme = false
@@ -76,11 +78,19 @@ private struct HomeExposureEffect: ViewModifier {
 
     func body(content: Content) -> some View {
         let current = target
-        return content.task(id: current) {
+        return content.environment(\.homeScores, scores).task(id: current) {
             guard let current, let pager else { return }
             do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
             guard !Task.isCancelled, current == target else { return }
             await pager.visible(current.ids)
+            // Immersive playback already has its own detail. Classic grids share one batch after scrolling stops.
+            guard !cards.isEmpty else { return }
+            let visible = Set(current.ids)
+            let missing = cards.filter { visible.contains($0.id) && $0.score == nil && scores[$0.id] == nil }
+            guard !missing.isEmpty, let ratings = try? await DramaAPI.shared.homeRatings(for: missing),
+                  !Task.isCancelled, current == target else { return }
+            if scores.count > 200 { scores = scores.filter { visible.contains($0.key) } }
+            scores.merge(ratings) { _, new in new }
         }
     }
 }
@@ -153,7 +163,7 @@ struct HomeView: View {
 
     private var lastVisible: Int? { loader.dramas.lastIndex { visibleCards[$0.id] != nil } }
     private var nextClassicCard: Drama? {
-        guard feed == .recommendation, let lastVisible, loader.dramas.indices.contains(lastVisible + 1) else { return nil }
+        guard let lastVisible, loader.dramas.indices.contains(lastVisible + 1) else { return nil }
         return loader.dramas[lastVisible + 1]
     }
 
@@ -179,7 +189,7 @@ struct HomeView: View {
                     .modifier(RecommendationPreloadEffect(candidate: nextClassicCard))
                     .modifier(HomeExposureEffect(pager: pagers[feed],
                         ids: loader.dramas.compactMap { visibleCards[$0.id] != nil ? $0.id : nil },
-                        positions: visibleCards))
+                        positions: visibleCards, cards: loader.dramas))
             }
         }
         .navigationTitle("")
@@ -191,11 +201,14 @@ struct HomeView: View {
         }
         .onChange(of: feed) { _ in load(reset: true) }
         .onChange(of: account.historyOwner) { _ in model.recommendationPreloads.clear() }
-        .onChange(of: account.guessOwner) { owner in
-            let changed = pagers[feed].map { $0.owner != owner } ?? false
-            pagers = pagers.filter { $0.value.owner == owner && $0.value.historyKey == account.guessHistoryKey }
-            if changed { load(reset: true) }
-        }
+        .onChange(of: account.guessOwner) { _ in accountDidChange() }
+        .onChange(of: account.guessHistoryKey) { _ in accountDidChange() }
+    }
+
+    private func accountDidChange() {
+        let hadPager = pagers[feed] != nil
+        pagers = pagers.filter { $0.value.owner == account.guessOwner && $0.value.historyKey == account.guessHistoryKey }
+        if hadPager && pagers[feed] == nil { load(reset: true) }
     }
 
     private var refreshButton: some View {
@@ -283,7 +296,10 @@ struct HomeView: View {
                     .frame(height: 210).frame(maxWidth: .infinity).clipped()
                 LinearGradient(colors: [.clear, .black.opacity(0.86)], startPoint: .top, endPoint: .bottom)
                 VStack(alignment: .leading, spacing: 7) {
-                    Text("今日推荐").font(.caption.weight(.semibold)).foregroundStyle(.white.opacity(0.85))
+                    HStack {
+                        Text("今日推荐").font(.caption.weight(.semibold)).foregroundStyle(.white.opacity(0.85))
+                        SeriesScoreBadge(drama: drama)
+                    }
                     Text(drama.title).font(.title3.bold()).foregroundStyle(.white).lineLimit(2)
                     HStack { Text(drama.episodeCount > 0 ? "全 \(drama.episodeCount) 集" : "精彩短剧").font(.caption).foregroundStyle(.white.opacity(0.8)); Spacer(); Button { model.play(drama) } label: { Label("立即播放", systemImage: "play.fill").font(.caption.bold()).padding(.horizontal, 13).padding(.vertical, 10).background(.white, in: Capsule()).foregroundStyle(Color(hex: 0xA9341F)) }.buttonStyle(.plain) }
                 }.padding(18)
@@ -410,13 +426,18 @@ struct HomeView: View {
         }
         let owner = account.guessOwner
         let historyKey = account.guessHistoryKey
-        let restart = reset || pagers[selected]?.owner != owner || pagers[selected]?.historyKey != historyKey
+        let scope = selected == .recommendation ? nil : HomeFeedScope(channel: selected, owner: owner, historyKey: historyKey)
+        let sameChannel = scope != nil && scope == loader.homeScope
+        let restart = reset || loader.homeScope != scope || pagers[selected]?.owner != owner || pagers[selected]?.historyKey != historyKey
         if restart {
-            visibleCards.removeAll()
-            pagers[selected] = makeGuessPager(channel: selected, owner: owner, historyKey: historyKey)
+            if !sameChannel { visibleCards.removeAll() }
+            // The pager from an empty first page still owns the continuation for retry.
+            if !sameChannel || !loader.canRetryChannel || pagers[selected] == nil {
+                pagers[selected] = makeGuessPager(channel: selected, owner: owner, historyKey: historyKey)
+            }
         }
         guard let pager = pagers[selected] else { return }
-        loader.load(reset: restart, onSuccess: { dramas in
+        loader.load(reset: restart, scope: scope, onSuccess: { dramas in
             if selected == .recommendation { persistUnviewedHomeCache(historyKey: historyKey, dramas: dramas) }
         }) { _ in try await pager.next() }
     }
@@ -476,7 +497,9 @@ private struct ImmersiveFeed: View {
                             .accessibilityIdentifier("immersive_feed")
                     }
                     .clipped()
-                    if discussion == nil, isLast, let banner { endBanner(banner).padding(.top, insets.top + 64) }
+                    if discussion == nil, isLast || loader.canRetryChannel, let banner {
+                        endBanner(banner).padding(.top, insets.top + 64)
+                    }
                 }
             }
             .ignoresSafeArea(.container)
@@ -512,7 +535,14 @@ private struct ImmersiveFeed: View {
         .modifier(RecommendationPreloadEffect(candidate: nextRecommendation, recent: preview.recent))
         .modifier(HomeExposureEffect(pager: pager, ids: settledCards))
         .task(id: nearbyIDs) { await preview.frames.warm(nearbyIDs) }
-        .onChange(of: loader.isLoading) { if !$0 { prefetch() } }
+        .onChange(of: loader.isLoading) { loading in
+            guard !loading else { return }
+            // A replacement can keep the first card and drop the one currently playing.
+            if let current, !loader.dramas.contains(where: { $0.id == current }) {
+                self.current = loader.dramas.first?.id
+            }
+            prefetch()
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
             preview.recent.clearMedia()
         }
@@ -537,7 +567,7 @@ private struct ImmersiveFeed: View {
             if let first { onViewed(first) }
             syncPreview()
         }
-        .onChange(of: feed) { _ in closeComments(); preview.resetFeed() }
+        .onChange(of: feed) { _ in closeComments(); preview.resetFeed(); model.recommendationPreloads.clear() }
         .onChange(of: account.historyOwner) { _ in closeComments(); preview.resetFeed(); syncPreview() }
         .onChange(of: model.playbackQuality) { _ in preview.resetFeed(); syncPreview() }
         .onAppear { visible = true; model.feedOnScreen = true; syncPreview(); prefetch() }
@@ -559,9 +589,16 @@ private struct ImmersiveFeed: View {
             syncPreview(phase: phase)
             if phase == .background { preview.frames.clear(); preview.recent.clearMedia() }
         }
+        .onReceive(preview.seasonEnded) { finale in
+            guard canContinuePreview(finale.drama) else { return }
+            preview.prepareNextSeason(after: finale, app: model) { next in
+                guard canContinuePreview(finale.drama) else { return }
+                preview.leavePage()
+                model.play(next)
+            }
+        }
         .onReceive(preview.autoAdvance) { event in
-            guard model.autoNext, model.openingDramaID == nil, discussion == nil, !isPaging, !dragging,
-                  isCurrentPage(event.detail.drama) else { return }
+            guard canContinuePreview(event.detail.drama) else { return }
             model.play(event.detail, resume: event.completed, recordsLocalHistory: true, feedPreview: preview)
         }
         .navigationDestination(isPresented: Binding(get: { legacyDetail != nil }, set: { if !$0 { legacyDetail = nil } })) {
@@ -608,7 +645,7 @@ private struct ImmersiveFeed: View {
                                                    height: max(0, size.height - insets.bottom))
         let gestureTopInset = insets.top + Self.topBarControlHeight + Self.topBarTopPadding
         return ImmersivePage(drama: drama, index: index, insets: insets, roomy: size.height >= 640, wide: size.width >= 600,
-                             preview: preview, frames: preview.frames, recommendation: feed == .recommendation,
+                             preview: preview, frames: preview.frames, preloadEnabled: true,
                              gestureTopInset: gestureTopInset, openDetail: openDetail, commentsOpen: commentsOpen, pictureSize: picture,
                              isCurrent: { isCurrentPage(drama) }, openComments: { showComments(drama) })
             .frame(width: size.width, height: size.height)
@@ -628,6 +665,11 @@ private struct ImmersiveFeed: View {
     private func closeComments() {
         guard discussion != nil else { return }
         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) { discussion = nil }
+    }
+
+    private func canContinuePreview(_ drama: Drama) -> Bool {
+        model.autoNext && model.openingDramaID == nil && discussion == nil && !isPaging && !dragging
+            && isCurrentPage(drama)
     }
 
     private func isCurrentPage(_ drama: Drama) -> Bool {
@@ -708,7 +750,7 @@ private struct ImmersiveFeed: View {
         } else if loader.dramas.indices.contains(index) {
             let drama = loader.dramas[index]
             preview.play(drama, resume: model.watchedEntry(for: drama),
-                         recommendations: feed == .recommendation ? model.recommendationPreloads : nil)
+                         recommendations: model.recommendationPreloads)
         } else {
             preview.stop()
         }
@@ -718,14 +760,14 @@ private struct ImmersiveFeed: View {
     private var isLast: Bool { index >= loader.dramas.count - 1 }
 
     private var nextRecommendation: Drama? {
-        guard feed == .recommendation, visible, !isPaging, !dragging, discussion == nil,
+        guard visible, !isPaging, !dragging, discussion == nil,
               preview.rendered, !preview.failed, loader.dramas.indices.contains(index + 1),
               loader.dramas[index].id == preview.dramaID else { return nil }
         return loader.dramas[index + 1]
     }
 
     private var nearbyIDs: [String] {
-        guard feed == .recommendation, visible, scenePhase == .active, model.playback == nil else { return [] }
+        guard visible, scenePhase == .active, model.playback == nil else { return [] }
         let center = index
         return [center, center - 1, center + 1, center - 2, center + 2].compactMap {
             loader.dramas.indices.contains($0) ? loader.dramas[$0].id : nil
@@ -753,6 +795,9 @@ private struct ImmersiveFeed: View {
                 }
             }
             .frame(maxWidth: .infinity)
+            if !loader.dramas.isEmpty {
+                PlaybackSoundButton(identifier: "immersive.sound", icon: topBarIcon)
+            }
             NavigationLink { SearchView() } label: { topBarIcon("magnifyingglass") }
                 .accessibilityLabel("搜索")
         }
@@ -969,7 +1014,7 @@ private struct ImmersivePage: View {
     let wide: Bool
     @ObservedObject var preview: FeedPreview
     @ObservedObject var frames: RecentFeedFrames
-    let recommendation: Bool
+    let preloadEnabled: Bool
     let gestureTopInset: CGFloat
     let openDetail: (() -> Void)?
     let commentsOpen: Bool
@@ -985,16 +1030,18 @@ private struct ImmersivePage: View {
     private var picture: some View {
         Color.black.overlay {
             if !active || !preview.rendered {
-                if recommendation, let still = frames.find(drama, history: watchedEntry,
+                if preloadEnabled, let still = frames.find(drama, history: watchedEntry,
                                                              playingEpisodeID: active ? preview.episodeID : nil,
                                                              owner: account.historyOwner, quality: model.playbackQuality) {
                     let size = still.presentationSize
-                    let mode = FeedPicture.aspectMode(video: size, viewport: pictureSize, commentsOpen: commentsOpen)
+                    let mode = model.feedAspectMode.aspectMode(video: size, viewport: pictureSize, commentsOpen: commentsOpen)
                     Image(decorative: still.image, scale: 1).resizable()
                         .aspectRatio(size.width / size.height, contentMode: mode == .zoom ? .fill : .fit)
                 } else {
                     AsyncImage(url: URL(string: drama.coverURL)) { phase in
-                        if let image = phase.image { image.resizable().scaledToFill() }
+                        if let image = phase.image {
+                            image.resizable().aspectRatio(contentMode: model.feedAspectMode == .fit ? .fit : .fill)
+                        }
                         else { LinearGradient(colors: [Color(hex: 0x3A2A26), Color(hex: 0x141416)], startPoint: .top, endPoint: .bottom) }
                     }
                 }
@@ -1002,7 +1049,7 @@ private struct ImmersivePage: View {
         }
         .overlay {
             if active, let player = preview.player {
-                let mode = FeedPicture.aspectMode(video: preview.videoSize, viewport: pictureSize, commentsOpen: commentsOpen)
+                let mode = model.feedAspectMode.aspectMode(video: preview.videoSize, viewport: pictureSize, commentsOpen: commentsOpen)
                 PlayerLayerView(player: player, aspectMode: mode) { preview.markRendered(for: player) }
                     .id(ObjectIdentifier(player))
                     .opacity(preview.rendered ? 1 : 0)
@@ -1035,7 +1082,7 @@ private struct ImmersivePage: View {
                 // Leave the channel bar above the preview's UIKit tap and hold recognizers.
                 if preview.failed {
                     FeedGestureView(tap: {
-                        preview.play(drama, resume: watchedEntry, recommendations: recommendation ? model.recommendationPreloads : nil)
+                        preview.play(drama, resume: watchedEntry, recommendations: preloadEnabled ? model.recommendationPreloads : nil)
                     }, holdBegan: {}, holdEnded: {})
                         .padding(.top, gestureTopInset)
                 } else if preview.player != nil {
@@ -1069,7 +1116,10 @@ private struct ImmersivePage: View {
         // Right column: 收藏、评论、选集 aligned with the play button.
         HStack(alignment: .bottom, spacing: 14) {
             VStack(alignment: .leading, spacing: 7) {
-                statusPill(watched: watched, continues: episodeNumber != nil)
+                HStack(spacing: 6) {
+                    statusPill(watched: watched, continues: episodeNumber != nil)
+                    SeriesScoreBadge(drama: detail?.drama.id == drama.id ? (detail?.drama ?? drama) : drama)
+                }
                 detailLink {
                     HStack(alignment: .center, spacing: 6) {
                         Text(drama.title)

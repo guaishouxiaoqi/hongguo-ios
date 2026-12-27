@@ -546,7 +546,11 @@ enum GuessFeed {
                     let title = first(detail["series_title"], raw["series_title"], detail["book_name"], raw["book_name"], detail["title"], raw["title"])
                     guard let id = numericID(detail["series_id"], raw["series_id"], detail["book_id"], raw["book_id"]),
                           id.count <= 24, !title.isEmpty, seen.insert(id).inserted else { continue }
-                    let firstVID = extractFirstEpisodeVID(raw: raw, detail: detail)
+                    let isAlbum = [card, raw, detail].contains { record in
+                        let type = ProtocolJSON.integer(record["content_type"])
+                        return type == 1003 || type == 1001 || record["album_info"] != nil
+                    }
+                    let firstVID = isAlbum ? "" : extractFirstEpisodeVID(raw: raw, detail: detail)
                     let commentCount = extractFirstEpisodeCommentCount(raw: raw, detail: detail)
                     dramas.append(Drama(
                         id: id,
@@ -555,7 +559,8 @@ enum GuessFeed {
                         summary: first(row["series_intro"], row["video_desc"]),
                         episodeCount: max(0, ProtocolJSON.integer(row["episode_cnt"])),
                         firstEpisodeVID: firstVID,
-                        commentCount: commentCount
+                        commentCount: commentCount,
+                        studio: first(raw["copyright"], detail["copyright"])
                     ))
                     let recFilter = filterRecord(raw) ?? filterRecord(detail) ?? cardRecFilter
                     let groupID = numericID(raw["recommend_group_id"], detail["recommend_group_id"], recFilter?["rec_group_id"])
@@ -888,10 +893,16 @@ actor GuessPager {
         try Task.checkCancellation()
 
         if dramas.isEmpty, let catalogue {
-            let reserve = firstPage ? nextSeen.compactMap { fallbackDramas[$0] } : []
-            let page = try await fallbackPage(catalogue, offset: 0, reserve: Array(reserve.prefix(6)))
+            // If the catalogue is empty or offline too, a first-page retry must continue
+            // after these batches instead of starting the same empty round again.
+            if firstPage {
+                cursor = nextCursor
+                if cursor.offset > GuessFeed.maxOffset { cursor.restartServer() }
+            }
             groups = nextGroups
             refreshRecords = nextRecords
+            let reserve = firstPage ? fallbackOrder.compactMap { fallbackDramas[$0] } : []
+            let page = try await fallbackPage(catalogue, offset: 0, reserve: reserve)
             for drama in page.dramas {
                 if let impression = fallbackImpressions[drama.id] { unexposed[drama.id] = impression }
             }
@@ -964,14 +975,19 @@ actor GuessPager {
             offset = page.nextOffset
             if !fresh.isEmpty || !more { break }
         }
-        if fresh.isEmpty { fresh = Array(seen.compactMap { repeats[$0] }.prefix(6)) }
+        if fresh.isEmpty {
+            let oldest = seen.compactMap { repeats[$0] }
+            // A known group can also arrive under a previously unseen series ID.
+            let groupRepeats = reserve.filter { !remembered.contains($0.id) }
+            fresh = Array((oldest + groupRepeats).prefix(6))
+        }
         let ids = fresh.map(\.id)
         if !ids.isEmpty, let history { await history.remember(ids, for: historyKey, channel: channel) }
         try Task.checkCancellation()
         delivered.formUnion(ids)
         seen = RecommendationHistory.normalized(seen + ids)
         batches += 1
-        catalogueOffset = offset
+        if !ids.isEmpty { catalogueOffset = offset }
         return DramaPage(dramas: fresh, hasMore: more && !fresh.isEmpty, nextOffset: batches)
     }
 }

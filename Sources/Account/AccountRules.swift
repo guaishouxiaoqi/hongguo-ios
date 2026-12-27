@@ -53,16 +53,22 @@ enum AccountRules {
     private static let whitespaceAndControls = CharacterSet.whitespacesAndNewlines.union(.controlCharacters)
 
     /// Account lists may contain only IDs/progress. Detail rows may also be incomplete.
-    static func metadataDrama(row: [String: Any], video: [String: Any]) -> Drama? {
+    static func metadataDrama(row: [String: Any], video: [String: Any], detailBookID: String? = nil) -> Drama? {
         func first(_ values: Any?...) -> String {
             values.map { ProtocolJSON.text($0).trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty } ?? ""
         }
-        let id = first(video["series_id"], row["series_id"], row["book_id"], video["book_id"])
+        let id = detailBookID ?? first(video["series_id"], row["series_id"], row["book_id"], video["book_id"])
         guard ProtocolJSON.identifier(id) != nil else { return nil }
         let title = first(row["book_name"], row["series_title"], video["series_title"], video["book_name"], video["title"], row["title"])
         let urls = [row["thumb_url"], row["series_cover_url"], row["series_cover"], video["series_cover_url"], video["series_cover"], video["cover"], video["cover_url"], video["thumb_url"]]
         let cover = urls.compactMap { ($0 as? String).map { $0.replacingOccurrences(of: "\\/", with: "/") } }.compactMap(safeImageURL).first ?? ""
-        let count = [row["episode_cnt"], row["episode_count"], video["episode_cnt"], video["episode_count"]].map { ProtocolJSON.integer($0) }.first { $0 > 0 } ?? 0
+        // The shelf's drama_chapter_number can exceed the published catalogue even for completed series.
+        let counts = [video["chapter_number"], row["chapter_number"], row["episode_cnt"], row["episode_count"],
+                      video["episode_cnt"], video["episode_count"]]
+        let count = counts.lazy.compactMap { value -> Int? in
+            if let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() { return nil }
+            return Int(ProtocolJSON.text(value).trimmingCharacters(in: .whitespacesAndNewlines))
+        }.first { $0 > 0 } ?? 0
         return Drama(id: id, title: title, coverURL: cover,
                      summary: first(row["abstract"], row["series_intro"], video["series_intro"], video["video_desc"]), episodeCount: count)
     }
@@ -77,7 +83,11 @@ enum AccountRules {
         return Drama(id: fallback.id, title: usefulTitle(update.title) ? update.title : fallback.title,
                      coverURL: cover(update.coverURL).isEmpty ? cover(fallback.coverURL) : cover(update.coverURL),
                      summary: update.summary.isEmpty ? fallback.summary : update.summary,
-                     episodeCount: update.episodeCount > 0 ? update.episodeCount : fallback.episodeCount)
+                     episodeCount: update.episodeCount > 0 ? update.episodeCount : fallback.episodeCount,
+                     firstEpisodeVID: update.firstEpisodeVID.isEmpty ? fallback.firstEpisodeVID : update.firstEpisodeVID,
+                     commentCount: update.commentCount > 0 ? update.commentCount : fallback.commentCount,
+                     score: update.score ?? fallback.score,
+                     studio: update.studio.isEmpty ? fallback.studio : update.studio)
     }
 
     /// Whether a cached or raw drama still lacks a real title or cover and should be enriched.
@@ -85,6 +95,11 @@ enum AccountRules {
         let title = drama.title.trimmingCharacters(in: .whitespacesAndNewlines)
         return title.isEmpty || title == "剧集" || title == "剧集 \(drama.id)" ||
             drama.coverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// A user refresh also checks cached positive counts, which can change as episodes come out.
+    static func favoritesToEnrich(_ shelf: [Drama], reloadCounts: Bool) -> [Drama] {
+        reloadCounts ? shelf : shelf.filter { $0.episodeCount <= 0 || needsMetadata($0) }
     }
 
     /// Retain only the current list's IDs and order. Never resurrect removed rows from cached metadata.
@@ -110,7 +125,10 @@ enum AccountRules {
             for value in ProtocolJSON.array(raw["data"]) {
                 let row = ProtocolJSON.dictionary(value)
                 let video = ProtocolJSON.dictionary(row["video_data"] ?? row)
-                guard let drama = metadataDrama(row: row, video: video), requested.contains(drama.id) else { continue }
+                // multi-detail is keyed by book_id. Its series_id can identify a different series.
+                let bookID = ProtocolJSON.identifier(row["book_id"])
+                guard let drama = metadataDrama(row: row, video: video, detailBookID: bookID),
+                      requested.contains(drama.id) else { continue }
                 matched += 1
                 for index in result.indices where result[index].id == drama.id {
                     result[index] = mergingMetadata(result[index], update: drama)
@@ -164,6 +182,32 @@ enum AccountRules {
         }
         guard rows.isEmpty || !result.isEmpty else { throw HGError.message("账户收藏条目格式发生变化") }
         return result.enumerated().sorted { $0.element.at != $1.element.at ? $0.element.at > $1.element.at : $0.offset < $1.offset }.map(\.element.id)
+    }
+
+    /// Check membership against the complete response, even when the UI only
+    /// keeps 200 recent rows. Otherwise an older favorite may be submitted twice.
+    static func favoriteWindow(_ ids: [String], checking target: String?) -> [String] {
+        let visible = ids.prefix(200)
+        guard let target, !visible.contains(target), ids.contains(target) else { return Array(visible) }
+        return [target] + visible.prefix(199)
+    }
+
+    /// A POST is never retried. Only an acknowledged write with a stale read
+    /// needs a second read. Both closures verify the account before accessing it.
+    @MainActor static func updateFavorite(
+        id: String, add: Bool, read: () async throws -> [Drama],
+        submit: (WriteRequest) async throws -> Void
+    ) async throws -> [Drama] {
+        guard ProtocolJSON.identifier(id) != nil else { throw HGError.message("作品编号无效") }
+        func matches(_ shelf: [Drama]) -> Bool { shelf.contains { $0.id == id } == add }
+        let before = try await read()
+        if matches(before) { return before }
+        try Task.checkCancellation()
+        try await submit(favoriteWrite(id: id, add: add, modifiedAt: Int64(Date().timeIntervalSince1970 * 1000)))
+        let confirmed = try await read()
+        if matches(confirmed) { return confirmed }
+        try await Task.sleep(for: .milliseconds(600))
+        return try await read()
     }
 
     struct WriteRequest {

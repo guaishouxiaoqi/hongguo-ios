@@ -428,9 +428,10 @@ struct ThemePreview: View {
     }
 }
 
-/// 播放设置：自动连播、预加载、画中画、默认清晰度、默认倍速、默认开启官方弹幕。
+/// 播放设置，包括连播、预加载、画中画、静音、画质、倍速、弹幕和横屏手势。
 struct PlaybackSettingsView: View {
     @EnvironmentObject private var model: AppModel
+    @ObservedObject private var sound = PlaybackSound.shared
 
     private var danmakuEnabledBinding: Binding<Bool> {
         Binding(
@@ -461,7 +462,28 @@ struct PlaybackSettingsView: View {
             } header: {
                 Text("播放行为")
             } footer: {
-                Text("推荐预加载默认开启，在首页提前缓存下一部推荐剧的一小段视频。下一集预加载默认关闭，开启后会在当前集缓存完成后提前准备下一集。两者都会额外使用流量。开启后台播放后，切出应用或锁屏时可继续播放音频并支持锁屏控制。开启竖屏默认隐藏状态栏后，竖屏播放自动隐藏顶部时间与电量栏；也可随时双指放大进入竖屏沉浸、双指捏合退出。")
+                Text("推荐预加载默认开启，在首页各频道提前缓存下一部剧的一小段视频。下一集预加载默认开启，播放正片时提前渐进预热下一集开头分块（手动上滑或自动连播均可复用），关闭后可节省额外流量。同时开启自动画中画和后台播放时，切出应用优先进入画中画，锁屏或小窗不可用时继续播放音频。开启竖屏默认隐藏状态栏后，竖屏播放自动隐藏顶部时间与电量栏；也可随时双指放大进入竖屏沉浸、双指捏合退出。")
+            }
+
+            Section {
+                Toggle("视频默认静音", isOn: Binding(get: { sound.defaultMuted }, set: sound.setDefaultMuted))
+                    .accessibilityIdentifier("settings.defaultMuted")
+            } footer: {
+                Text("开启后，每次启动应用都会将首页试看和正片静音。点视频顶部的喇叭可切换声音，调高音量也能开声。本次选择会保留到应用退出。")
+            }
+
+            Section {
+                Picker("首页画幅", selection: $model.feedAspectMode) {
+                    ForEach(FeedPicture.allCases, id: \.self) { mode in
+                        Text(mode.label).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .accessibilityIdentifier("settings.feedAspectMode")
+            } header: {
+                Text("首页画幅")
+            } footer: {
+                Text("仅影响首页试看。自动适配会在裁切较少时铺满竖屏。完整显示保留全部画面，等比铺满可能裁切边缘。")
             }
 
             Section {
@@ -484,10 +506,12 @@ struct PlaybackSettingsView: View {
             Section {
                 Toggle("默认开启官方弹幕", isOn: danmakuEnabledBinding)
                     .accessibilityIdentifier("settings.danmaku")
+                Toggle("合并相同弹幕", isOn: $model.danmaku.mergeDuplicates)
+                    .accessibilityIdentifier("settings.danmakuMerge")
             } header: {
                 Text("弹幕")
             } footer: {
-                Text("播放页仍可随时微调显示区域、字号、透明度、速度与密度。")
+                Text("合并后，3 秒内相同的弹幕只显示一次，并标注条数。播放时也可在弹幕面板调整。")
             }
 
             Section {
@@ -778,7 +802,7 @@ struct AccountSettingsView: View {
                 Button {
                     Task {
                         if account.authenticated {
-                            await account.refresh()
+                            await account.refresh(reloadFavoriteCounts: true)
                         } else {
                             await account.verify()
                         }

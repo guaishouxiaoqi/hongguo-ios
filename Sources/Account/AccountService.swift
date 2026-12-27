@@ -15,6 +15,7 @@ private struct AccountSnapshot: Codable {
     var reservations: [CloudReservation]
     var pendingProgress: [CloudProgressUpload]?
     var likes: [Drama]?
+    var favoriteFolders: [FavoriteFolder]?
 }
 
 private struct CloudProgressUpload: Codable {
@@ -106,6 +107,9 @@ final class AccountService: ObservableObject {
     @Published private(set) var busy = false
     @Published private(set) var message: String?
     @Published private(set) var favorites: [Drama] = []
+    @Published private var folderCache = FavoriteFolderCache()
+    var favoriteFolders: [FavoriteFolder] { authenticated ? folderCache.folders : [] }
+    var foldersUnavailable: Bool { authenticated && folderCache.unavailable }
     @Published private(set) var history: [LibraryEntry] = []
     @Published private(set) var reservations: [CloudReservation] = []
     @Published private(set) var likes: [Drama] = []
@@ -132,6 +136,7 @@ final class AccountService: ObservableObject {
     private var credentials: AccountCredentials?
     private(set) var profileID = ""
     private var generation = UUID()
+    private var favoriteRevision = UUID()
     private var favoriteOptimistic = [String: (drama: Drama, add: Bool)]()
     private var pendingProgress = [String:CloudProgressUpload]() {
         didSet { pendingProgressCount = pendingProgress.count }
@@ -167,6 +172,7 @@ final class AccountService: ObservableObject {
             credentials = snapshot.credentials; profileID = snapshot.profileID; nickname = snapshot.nickname
             avatarURL = snapshot.avatarURL.flatMap(AccountRules.safeImageURL) ?? ""
             favorites = snapshot.favorites; history = snapshot.history; reservations = snapshot.reservations; likes = snapshot.likes ?? []
+            folderCache.update(snapshot.favoriteFolders ?? [], on: Set(favorites.map(\.id)))
             if progressUploadsEnabled { for entry in snapshot.pendingProgress ?? [] { pendingProgress[entry.drama.id] = entry } }
             pendingProgressCount = pendingProgress.count
             state = "登录态待验证"
@@ -279,6 +285,7 @@ final class AccountService: ObservableObject {
         AccountTransport.shared.cancelAndReset()
         cancelUploads(); pendingProgress = [:]
         generation = UUID(); authenticated = false
+        folderCache = FavoriteFolderCache()
         profileID = ""; nickname = ""; avatarURL = ""; favorites = []; history = []; reservations = []; likes = []; stats = nil; pendingFavorites = []; favoriteBusyIDs = []; favoriteOptimistic = [:]; lastSyncAt = nil
         progressUploadsEnabled = false
         credentials = candidate
@@ -368,20 +375,32 @@ final class AccountService: ObservableObject {
         AccountTransport.shared.cancelAndReset()
         generation = UUID(); credentials = nil; profileID = ""; nickname = ""; avatarURL = ""
         authenticated = false; busy = false; state = "未登录"
+        folderCache = FavoriteFolderCache()
         waitingForNetwork = false; progressUploadsEnabled = false
         finishInitialVerificationWaiters()
         favorites = []; history = []; reservations = []; likes = []; stats = nil; listErrors = []; pendingFavorites = []; favoriteBusyIDs = []; favoriteOptimistic = [:]; lastSyncAt = nil
         do { try AccountVault.clear(); message = nil } catch { message = "账号已退出，但本机加密缓存清理失败，请重试退出。" }
     }
 
-    func refresh() async {
+    func refresh(reloadFavoriteCounts: Bool = false) async {
         guard authenticated, let candidate = credentials, !busy else { return }
         busy = true; let ticket = generation; listErrors = []; message = nil
         defer { if ticket == generation { busy = false } }
+        var folderRevision: UUID?
         do {
-            let result = try await fetchFavorites(candidate)
+            let revision = favoriteRevision
+            let checking = pendingFavorites.subtracting(favoriteBusyIDs)
+            let result = try await fetchFavorites(candidate, reloadCounts: reloadFavoriteCounts)
             guard ticket == generation else { return }
-            favorites = mergingOptimisticFavorites(result); pendingFavorites.removeAll()
+            // A background refresh can finish after a newer write or its readback.
+            if revision == favoriteRevision {
+                favorites = mergingOptimisticFavorites(result)
+                pendingFavorites.subtract(checking)
+                if favoriteBusyIDs.isEmpty {
+                    folderCache.retain(on: Set(favorites.map(\.id)))
+                    folderRevision = revision
+                }
+            }
         } catch {
             guard ticket == generation else { return }
             if handleExpired(error) { return }
@@ -416,10 +435,41 @@ final class AccountService: ObservableObject {
         }
         // Optional counters: a failure simply leaves them out.
         if let (raw,_) = try? await appJSON(candidate, path: "/reading/user/basic_info/get/v1/"), ticket == generation { stats = AccountRules.stats(raw) }
+        // Publish the regular lists first. An unavailable folder endpoint must not invalidate them.
+        if let folderRevision {
+            await refreshFavoriteFolders(candidate, ticket: ticket, revision: folderRevision)
+        }
         if ticket == generation {
             if listErrors.isEmpty { lastSyncAt = Date() }
             try? persist(); scheduleUploads(force: false)
         }
+    }
+
+    private func refreshFavoriteFolders(_ candidate: AccountCredentials, ticket: UUID, revision: UUID) async {
+        func isCurrent() -> Bool {
+            !Task.isCancelled && authenticated && generation == ticket
+                && favoriteRevision == revision && favoriteBusyIDs.isEmpty
+        }
+        guard isCurrent() else { return }
+        let shelf = Set(favorites.map(\.id))
+        let directory: [FavoriteFolder]?
+        do {
+            directory = try await FavoriteFolderReader.read(ownerID: profileID, visibleIDs: shelf) { path, body in
+                guard isCurrent() else { throw CancellationError() }
+                do {
+                    return try await appJSON(candidate, path: path, body: body, gzip: true).0
+                } catch let failure as AccountFailure where failure.expired {
+                    // Stop issuing optional detail requests. Regular account reads own session expiry.
+                    throw URLError(.userAuthenticationRequired)
+                }
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            directory = nil
+        }
+        guard isCurrent() else { return }
+        folderCache.update(directory, on: shelf)
     }
 
     /// Whose 猜你喜欢 a new round shows: the verified app account's session, or nil for the anonymous feed.
@@ -708,6 +758,7 @@ final class AccountService: ObservableObject {
         guard !pendingFavorites.contains(drama.id) else { await refresh(); return }
         let ticket = generation
         let wasPresent = favorites.contains { $0.id == drama.id }
+        favoriteRevision = UUID()
         favoriteBusyIDs.insert(drama.id)
         favoriteOptimistic[drama.id] = (drama, add)
         favorites = mergingOptimisticFavorites(favorites)
@@ -716,39 +767,36 @@ final class AccountService: ObservableObject {
         var acknowledged = false
         defer {
             if ticket == generation {
+                favoriteRevision = UUID()
                 favoriteBusyIDs.remove(drama.id)
                 favoriteOptimistic.removeValue(forKey: drama.id)
             }
         }
         do {
-            let before = try await fetchFavoriteShelf(candidate, extraKnown: [drama])
-            guard ticket == generation else { return }
-            if before.contains(where: { $0.id == drama.id }) == add {
-                favoriteOptimistic.removeValue(forKey: drama.id)
-                favorites = mergingOptimisticFavorites(before)
-                try persist()
-                message = add ? "已收藏" : "已取消收藏"
-                return
+            let confirmed = try await AccountRules.updateFavorite(id: drama.id, add: add) {
+                guard ticket == generation else { throw CancellationError() }
+                let shelf = try await fetchFavoriteShelf(candidate, extraKnown: [drama])
+                guard ticket == generation else { throw CancellationError() }
+                // Check the complete list before the 200-entry display limit, including preflight
+                // removals by another device. Re-adding a favorite does not restore its old groups.
+                folderCache.retain(on: Set(shelf.ids), fullShelf: true)
+                return shelf.entries
+            } submit: { write in
+                guard ticket == generation else { throw CancellationError() }
+                submitted = true
+                pendingFavorites.insert(drama.id)
+                _ = try await appJSON(candidate, write: write)
+                acknowledged = true
             }
-            let write = try AccountRules.favoriteWrite(id: drama.id, add: add, modifiedAt: Int64(Date().timeIntervalSince1970 * 1000))
-            submitted = true
-            pendingFavorites.insert(drama.id)
-            _ = try await appJSON(candidate, write: write)
-            acknowledged = true
-            var confirmed = try await fetchFavoriteShelf(candidate, extraKnown: [drama])
             guard ticket == generation else { return }
-            if confirmed.contains(where: { $0.id == drama.id }) != add {
-                try? await Task.sleep(for: .milliseconds(600))
-                guard ticket == generation else { return }
-                confirmed = (try? await fetchFavoriteShelf(candidate, extraKnown: [drama])) ?? confirmed
-                guard ticket == generation else { return }
-            }
             favoriteOptimistic.removeValue(forKey: drama.id)
             favorites = mergingOptimisticFavorites(confirmed)
             guard confirmed.contains(where: { $0.id == drama.id }) == add else {
                 throw HGError.message("收藏请求已提交，云端尚未确认。请刷新核对，不要重复提交。")
             }
-            pendingFavorites.remove(drama.id); try persist(); message = add ? "已收藏" : "已取消收藏"
+            pendingFavorites.remove(drama.id)
+            message = add ? "已收藏" : "已取消收藏"
+            do { try persist() } catch { message = "云端已确认，保存本机缓存失败，请刷新片单。" }
         } catch {
             guard ticket == generation else { return }
             favoriteOptimistic.removeValue(forKey: drama.id)
@@ -769,7 +817,10 @@ final class AccountService: ObservableObject {
                     favorites.removeAll { $0.id == drama.id }
                 }
             }
-            if !handleExpired(error) { message = safeMessage(error) }
+            if !handleExpired(error) {
+                message = pendingFavorites.contains(drama.id)
+                    ? "收藏结果尚未确认，请刷新核对，不要重复提交。" : safeMessage(error)
+            }
         }
     }
 
@@ -852,41 +903,48 @@ final class AccountService: ObservableObject {
     }
 
     /// Lightweight shelf read without multi-detail enrichment, used by favorite write confirmation.
-    private func fetchFavoriteShelf(_ candidate: AccountCredentials, extraKnown: [Drama] = []) async throws -> [Drama] {
+    private func fetchFavoriteShelf(_ candidate: AccountCredentials, extraKnown: [Drama] = []) async throws -> (entries: [Drama], ids: [String]) {
         let ticket = generation
         let light: [String]?
         do { light = try AccountRules.favoriteList(try await appJSON(candidate, path: "/reading/bookapi/bookshelf/video/list/v1/").0) }
         catch let failure as AccountFailure where failure.expired { throw failure }
         catch is CancellationError { throw CancellationError() }
         catch { light = nil }
-        let rawRows: [Drama]
-        if let ids = light {
-            if ids.isEmpty {
-                do { rawRows = try await fetchLegacyFavoriteShelf(candidate, ticket: ticket) }
-                catch let failure as AccountFailure where failure.expired { throw failure }
-                catch is CancellationError { throw CancellationError() }
-                catch { rawRows = [] }
-            } else {
-                rawRows = Array(ids.prefix(200)).map { Drama(id: $0, title: "剧集 \($0)", coverURL: "", summary: "", episodeCount: 0) }
-            }
+        let ids: [String]
+        var legacy = [String: Drama]()
+        if let light, !light.isEmpty {
+            ids = light
         } else {
-            rawRows = try await fetchLegacyFavoriteShelf(candidate, ticket: ticket)
+            do {
+                let rows = try await fetchLegacyFavoriteShelf(candidate, ticket: ticket)
+                ids = rows.map(\.id)
+                legacy = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
+            } catch let failure as AccountFailure where failure.expired { throw failure }
+            catch is CancellationError { throw CancellationError() }
+            catch {
+                guard light != nil else { throw error }
+                ids = []
+            }
         }
         var known = [String: Drama]()
         for item in favorites + history.map(\.drama) + likes + reservations.map(\.drama) + extraKnown {
             known[item.id] = known[item.id].map { AccountRules.mergingMetadata(item, update: $0) } ?? item
         }
-        return rawRows.map { AccountRules.mergingMetadata(known[$0.id] ?? $0, update: $0) }
+        let entries = AccountRules.favoriteWindow(ids, checking: extraKnown.first?.id).map { id in
+            let row = legacy[id] ?? Drama(id: id, title: "剧集 \(id)", coverURL: "", summary: "", episodeCount: 0)
+            return AccountRules.mergingMetadata(known[id] ?? row, update: row)
+        }
+        return (entries, ids)
     }
 
     /// Current official clients read the light `video/list` shelf and name it from the detail batch; `video/info`
     /// stays as the fallback when the light list fails, or is empty for an account still on the old logic.
-    private func fetchFavorites(_ candidate: AccountCredentials) async throws -> [Drama] {
+    private func fetchFavorites(_ candidate: AccountCredentials, reloadCounts: Bool) async throws -> [Drama] {
         let ticket = generation
-        let shelf = try await fetchFavoriteShelf(candidate)
-        let missing = shelf.filter(AccountRules.needsMetadata)
-        guard !missing.isEmpty else { return shelf }
-        let filled = try await enrich(missing, candidate: candidate, ticket: ticket)
+        let shelf = try await fetchFavoriteShelf(candidate).entries
+        let requested = AccountRules.favoritesToEnrich(shelf, reloadCounts: reloadCounts)
+        guard !requested.isEmpty else { return shelf }
+        let filled = try await enrich(requested, candidate: candidate, ticket: ticket)
         let byID = Dictionary(uniqueKeysWithValues: filled.map { ($0.id, $0) })
         return shelf.map { AccountRules.mergingMetadata($0, update: byID[$0.id]) }
     }
@@ -902,7 +960,8 @@ final class AccountService: ObservableObject {
             return drama(row: row, video: video)
         }
         guard rows.isEmpty || !result.isEmpty else { throw HGError.message("账户收藏条目格式发生变化") }
-        return unique(result)
+        var seen = Set<String>()
+        return result.filter { seen.insert($0.id).inserted }
     }
     /// The endpoint intermittently answers with an empty body, so one read is repeated once.
     private func fetchLikes(_ candidate: AccountCredentials) async throws -> [Drama] {
@@ -1071,7 +1130,9 @@ final class AccountService: ObservableObject {
     }
     private func persist() throws {
         guard let credentials else { return }
-        try AccountVault.save(AccountSnapshot(credentials: credentials, profileID: profileID, nickname: nickname, avatarURL: avatarURL, favorites: favorites, history: history, reservations: reservations, pendingProgress:Array(pendingProgress.values), likes: likes))
+        try AccountVault.save(AccountSnapshot(credentials: credentials, profileID: profileID, nickname: nickname, avatarURL: avatarURL,
+                                              favorites: favorites, history: history, reservations: reservations,
+                                              pendingProgress: Array(pendingProgress.values), likes: likes, favoriteFolders: folderCache.folders))
     }
     private func handleExpired(_ error: Error) -> Bool {
         guard let failure = error as? AccountFailure, failure.expired else { return false }
@@ -1082,6 +1143,7 @@ final class AccountService: ObservableObject {
         uploadCooldownUntil = .distantPast; uploadCooldownTask?.cancel(); uploadCooldownTask = nil
         generation = UUID(); AccountTransport.shared.cancelAndReset()
         credentials = nil; authenticated = false; busy = false; state = "登录已过期"
+        folderCache = FavoriteFolderCache()
         waitingForNetwork = false; progressUploadsEnabled = false
         nickname = ""; avatarURL = ""; profileID = ""; favorites = []; history = []; reservations = []; likes = []; stats = nil; pendingFavorites = []; favoriteBusyIDs = []; favoriteOptimistic = [:]; lastSyncAt = nil
         message = "登录会话已失效，请重新登录。"

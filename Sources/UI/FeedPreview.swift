@@ -34,6 +34,7 @@ final class FeedPreview: ObservableObject {
     @Published private(set) var detail: DramaDetail?
     // Only a new playback completion can open the full player. Restoring a finished item must not reopen it.
     let autoAdvance = PassthroughSubject<(detail: DramaDetail, completed: LibraryEntry), Never>()
+    let seasonEnded = PassthroughSubject<DramaDetail, Never>()
     let frames = RecentFeedFrames()
     let recent = RecentFeedPreviews()
     private weak var recommendations: RecommendationPreloads?
@@ -57,8 +58,11 @@ final class FeedPreview: ObservableObject {
     private weak var observedPlayer: AVPlayer?
     private var watchToken: UUID?
     private var historyRemoval: AnyCancellable?
+    private let sound: PlaybackSound
+    private var soundBinding: AnyCancellable?
 
-    init(library: LibraryStore) {
+    init(library: LibraryStore, sound: PlaybackSound? = nil) {
+        self.sound = sound ?? .shared
         // The feed view is off screen while the library is being edited.
         historyRemoval = library.historyRemoved.sink { [weak self] change in
             guard let self, change.owner == AccountService.shared.historyOwner else { return }
@@ -155,10 +159,13 @@ final class FeedPreview: ObservableObject {
                 }
                 let episodeID: String
                 let seriesID: String
+                let isAlbumEpisode: Bool
                 let startPosition: Double
                 if !fastVID.isEmpty {
+                    // Only ordinary cards supply a direct video ID. Albums resolve their child series from detail.
                     episodeID = fastVID
                     seriesID = drama.id
+                    isAlbumEpisode = false
                     startPosition = resume?.position ?? 0
                     self?.episodeID = episodeID
                     self?.loadDetail(drama, ticket: ticket)
@@ -168,12 +175,14 @@ final class FeedPreview: ObservableObject {
                     guard let selected = detail.feedSelection(resume) else { throw HGError.message("这部剧暂时没有可播放剧集") }
                     episodeID = selected.episode.id
                     seriesID = detail.drama.id
+                    isAlbumEpisode = selected.episode.isAlbumEpisode
                     startPosition = selected.position
                     guard self?.ticket == ticket else { return }
                     self?.episodeID = episodeID
                     self?.detail = detail
                 }
-                let track = try await DramaAPI.shared.track(episodeID: episodeID, seriesID: seriesID, quality: quality)
+                let track = try await DramaAPI.shared.track(episodeID: episodeID, seriesID: seriesID, quality: quality,
+                                                            isAlbumEpisode: isAlbumEpisode)
                 try Task.checkCancellation()
                 let item: AVPlayerItem
                 if let url = try await MediaPreparer.shared.cachedPlayback(track: track, episodeID: episodeID) {
@@ -338,6 +347,7 @@ final class FeedPreview: ObservableObject {
         watchToken = WatchTimeTracker.shared.bind()
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
         try? AVAudioSession.sharedInstance().setActive(true)
+        soundBinding = sound.bind(to: player)
         player.automaticallyWaitsToMinimizeStalling = stream == nil
         player.actionAtItemEnd = .pause
         if recommendations != nil { frames.attach(to: item) }
@@ -379,8 +389,11 @@ final class FeedPreview: ObservableObject {
                 guard played else { return }
                 if self.detail == nil { await self.detailTask?.value }
                 guard self.ticket == ticket, !self.failed, let detail = self.detail, detail.drama.id == self.dramaID,
-                      let index = detail.episodes.firstIndex(where: { $0.id == self.episodeID }),
-                      detail.episodes.indices.contains(index + 1) else { return }
+                      let index = detail.episodes.firstIndex(where: { $0.id == self.episodeID }) else { return }
+                guard detail.episodes.indices.contains(index + 1) else {
+                    if detail.serializing != true { self.seasonEnded.send(detail) }
+                    return
+                }
                 let episode = detail.episodes[index]
                 let completed = LibraryEntry(drama: detail.drama, episodeID: episode.id, episodeIndex: episode.index,
                                              position: 0, updatedAt: Date(), completed: true)
@@ -460,6 +473,25 @@ final class FeedPreview: ObservableObject {
         refreshWatchTime()
     }
 
+    /// Only a newly finished preview can advance. Swiping away or opening
+    /// another player cancels this lookup along with the preview's media task.
+    func prepareNextSeason(after finale: DramaDetail, app: AppModel,
+                           play: @escaping @MainActor (DramaDetail) -> Void) {
+        guard ended, app.autoNext, finale.drama.id == dramaID, !failed else { return }
+        let ticket = ticket
+        let owner = AccountService.shared.playbackToken
+        let drama = finale.drama
+        task = Task { [weak self] in
+            guard let works = try? await DramaAPI.shared.related(id: drama.id), !Task.isCancelled,
+                  let next = RelatedWorks.nextSeason(works, currentID: drama.id, title: drama.title), !next.upcoming,
+                  app.autoNext, owner == AccountService.shared.playbackToken,
+                  let loaded = try? await app.libraryDetail(next.drama), loaded.drama.id == next.id,
+                  !loaded.episodes.isEmpty, !Task.isCancelled, app.autoNext, owner == AccountService.shared.playbackToken,
+                  let self, self.ticket == ticket, self.ended, !self.failed else { return }
+            play(loaded)
+        }
+    }
+
     func resetFeed() {
         stop()
         recent.clear()
@@ -490,6 +522,7 @@ final class FeedPreview: ObservableObject {
     }
 
     private func clearPlayback() {
+        soundBinding = nil
         WatchTimeTracker.shared.close(watchToken)
         watchToken = nil
         frames.detach()

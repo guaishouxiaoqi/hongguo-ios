@@ -164,7 +164,23 @@ private func watched(_ number: Int, _ episode: Int, completed: Bool = false) -> 
         restart.toggleFavorite(drama)
         let favorites = restart.visibleFavorites(cloud: [drama, secondDrama], progress: [completed])
         try expect(favorites.map(\.id) == [drama.id, secondDrama.id] && favorites[0].completed, "Favorite sources should deduplicate and use watch progress")
+        let published = Drama(id: drama.id, title: drama.title, coverURL: drama.coverURL, summary: "", episodeCount: 8)
+        var rich = drama
+        rich.firstEpisodeVID = "8001"; rich.commentCount = 27; rich.score = 9.2; rich.studio = "合成工作室"
+        let progress = LibraryEntry(drama: rich, episodeID: episode.id, episodeIndex: 3, position: 12, updatedAt: completed.updatedAt)
+        let adjusted = restart.visibleFavorites(cloud: [secondDrama, published], progress: [progress])
+        try expect(adjusted.map(\.id) == [drama.id, secondDrama.id] && adjusted[0].drama.episodeCount == 8,
+                   "Published count must correct both the duplicate local card and stale history")
+        try expect(adjusted[0].episodeID == episode.id && adjusted[0].episodeIndex == 3 && adjusted[0].position == 12 &&
+                   adjusted[0].updatedAt == progress.updatedAt && adjusted[0].drama.firstEpisodeVID == rich.firstEpisodeVID &&
+                   adjusted[0].drama.commentCount == rich.commentCount && adjusted[0].drama.score == rich.score && adjusted[0].drama.studio == rich.studio,
+                   "Correcting a count must preserve the checkpoint and playback metadata")
+        try expect(restart.favorites.first?.drama == drama, "Account metadata must not overwrite guest favorites")
         restart.removeFavorite(id: drama.id)
+        let remote = restart.visibleFavorites(cloud: [published], progress: [completed]).first
+        try expect(remote?.drama.episodeCount == 8 && remote?.completed == true, "Cloud-only favorite must retain progress and published count")
+        let unknown = Drama(id: drama.id, title: drama.title, coverURL: "", summary: "", episodeCount: 0)
+        try expect(restart.visibleFavorites(cloud: [unknown], progress: [progress]) == [progress], "Unknown cloud count must not erase a known count")
         try expect(restart.visibleFavorites(cloud: [drama], progress: []).first?.id == drama.id, "Removing a local favorite must preserve the account copy")
     }
 
@@ -252,6 +268,17 @@ private func watched(_ number: Int, _ episode: Int, completed: Bool = false) -> 
         try expect(items.watching.map(\.id) == [1, 4].map { fixtureDrama($0).id }, "Resume unfinished episodes and skip finished series")
         try expect(items.updates.map(\.id) == [2, 5].map { fixtureDrama($0).id }, "Show at most two updates not already in progress")
         try expect(items.favorites.map(\.id) == [3, 6].map { fixtureDrama($0).id }, "Fill favorite slots after cross-section deduplication")
+        let withReservations = LibraryOverviewItems(history: history, following: following,
+            favorites: (1...8).map { watched($0, 1) }, released: [1, 2, 3, 3, 4, 5, 6, 7].map { fixtureDrama($0) }, columns: 2)
+        try expect(withReservations.released.map(\.id) == [3, 6].map { fixtureDrama($0).id },
+                   "One row of released reservations, skipping duplicates and visible watch/update cards")
+        try expect(withReservations.favorites.map(\.id) == [7, 8].map { fixtureDrama($0).id },
+                   "Only displayed reservations should displace a favorite")
+        let hidden = LibraryOverviewItems(history: history, following: following, favorites: [],
+                                          released: [1, 2].map { fixtureDrama($0) }, columns: 2)
+        try expect(hidden.released.isEmpty, "Hide the reservation row when no new card remains")
+        let onlyReservations = LibraryOverviewItems(history: [], following: [], favorites: [], released: [fixtureDrama(3)], columns: 3)
+        try expect(onlyReservations.released.count == 1, "Reservations can be the only section on the overview")
 
         try expect(LibraryChannel.allCases == [.overview, .following, .favorites, .history], "Unexpected default channel order")
         let custom: [LibraryChannel] = [.history, .favorites, .overview, .following]

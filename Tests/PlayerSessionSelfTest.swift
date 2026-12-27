@@ -20,7 +20,16 @@ struct PlaybackRequest {
     var playbackQuality = "auto"
     let library: LibraryStore
     init(root: URL) { library = LibraryStore(directory: root) }
-    func play(_ drama: Drama) {}
+    var loadingSeason = false
+    var seasonDelay: Duration?
+    func libraryDetail(_ drama: Drama) async throws -> DramaDetail {
+        loadingSeason = true
+        defer { loadingSeason = false }
+        if let seasonDelay { try await Task.sleep(for: seasonDelay) }
+        return try DramaAPI.shared.detail(drama: drama)
+    }
+    func progress(for id: String) -> LibraryEntry? { library.progress(for: id) }
+    func updateFollowingDetail(_ detail: DramaDetail) {}
 }
 struct AVAudioSession {
     enum Category { case playback }
@@ -39,8 +48,7 @@ struct AVAudioSession {
 }
 enum Haptics { static func holdSpeedBegan() {} }
 func friendlyError(_ error: Error) -> String { error.localizedDescription }
-struct RelatedWork { let id: String, drama: Drama, season: String, upcoming: Bool }
-enum RelatedWorks { static func nextSeason(_ works: [RelatedWork]) -> RelatedWork? { nil } }
+enum PlaybackRegistration { static let deviceProfile: [String: String] = [:] }
 enum PublicEpisodeSource { struct Failure: Error {} }
 @MainActor final class DramaAPI {
     struct PlaybackRefusal: Error {}
@@ -48,19 +56,24 @@ enum PublicEpisodeSource { struct Failure: Error {} }
     var movie: URL!
     var previewDetail: DramaDetail?
     var requests = [String]()
+    var albumRequests = [String]()
     var cancelledID: String?
+    var failures = [Error]()
     var trackDelay: Duration?
     func detail(drama: Drama) throws -> DramaDetail {
         guard let previewDetail, previewDetail.drama.id == drama.id else { throw HGError.message("Missing test drama") }
         return previewDetail
     }
-    func track(episodeID: String, seriesID: String, quality: String) async throws -> VideoTrack {
+    func track(episodeID: String, seriesID: String, quality: String, isAlbumEpisode: Bool) async throws -> VideoTrack {
         requests.append(episodeID)
+        if isAlbumEpisode { albumRequests.append(episodeID) }
+        if !failures.isEmpty { throw failures.removeFirst() }
         if let trackDelay { try await Task.sleep(for: trackDelay) }
         if episodeID == cancelledID { throw CancellationError() }
         return VideoTrack(url: movie, spadeA: "", encrypted: false, definition: quality)
     }
-    func related(id: String) -> [RelatedWork] { [] }
+    var relatedWorks: [String: [RelatedWork]] = [:]
+    func related(id: String) -> [RelatedWork] { relatedWorks[id] ?? [] }
     func upcomingRelease(id: String, title: String) -> String { "" }
 }
 @MainActor final class MediaPreparer {
@@ -79,18 +92,21 @@ enum PublicEpisodeSource { struct Failure: Error {} }
 @MainActor final class ProgressivePlayback {
     let asset: AVURLAsset
     static var openStreams = 0
+    static var initialProgress: Double = 1
+    static var openedEpisodeIDs: [String] = []
     static var openedEpisodes = [String]()
     static var unavailableEpisodeID: String?
     static var unavailableAttemptsRemaining = 0
     var source: Self { self }
     private init(url: URL) { asset = AVURLAsset(url: url); Self.openStreams += 1 }
     static func open(track: VideoTrack, episodeID: String, progress: (String, Double) -> Void = { _, _ in }) throws -> ProgressivePlayback {
+        Self.openedEpisodeIDs.append(episodeID)
         openedEpisodes.append(episodeID)
         if unavailableEpisodeID == episodeID, unavailableAttemptsRemaining > 0 {
             unavailableAttemptsRemaining -= 1
             throw MediaError.unavailable
         }
-        progress("", 1)
+        progress("", Self.initialProgress)
         return ProgressivePlayback(url: track.url)
     }
     static var warmPositions: [Double] = []
@@ -100,7 +116,7 @@ enum PublicEpisodeSource { struct Failure: Error {} }
     func trimForFeed() async -> Int { 512 }
     func resume() {}
     func pause() {}
-    func metrics() -> (length: Int, availableBytes: Int) { (1, 1) }
+    func metrics() -> (length: Int, availableBytes: Int) { (100, Int(Self.initialProgress * 100)) }
     func close() { Self.openStreams -= 1; precondition(Self.openStreams >= 0) }
 }
 
@@ -166,8 +182,42 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         }
     }
 
+    private static func verifyPlaybackSound() {
+        let suite = "hongguo.sound.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let sound = PlaybackSound(defaults: defaults)
+        let player = AVQueuePlayer()
+        let binding = sound.bind(to: player)
+        sound.toggleSound()
+        precondition(!sound.defaultMuted && !sound.isMuted && !player.isMuted)
+        sound.setDefaultMuted(true)
+        precondition(player.isMuted)
+        sound.volumeChanged(from: 0.5, to: 0.4, sameOutput: true, foreground: true)
+        sound.volumeChanged(from: 0.5, to: 0.5, sameOutput: true, foreground: true)
+        sound.volumeChanged(from: 0.5, to: 0.6, sameOutput: false, foreground: true, now: 1)
+        sound.volumeChanged(from: 0.6, to: 0.8, sameOutput: true, foreground: true, now: 1.1)
+        sound.volumeChanged(from: 0.5, to: 0.6, sameOutput: true, foreground: false, now: 2)
+        precondition(player.isMuted)
+        sound.volumeChanged(from: 0.5, to: 0.6, sameOutput: true, foreground: true, now: 3)
+        precondition(!player.isMuted && sound.defaultMuted && PlaybackSound(defaults: defaults).isMuted)
+        sound.toggleSound()
+        sound.adjustedVolume(from: 0.7, to: 0.3, now: 4)
+        sound.adjustedVolume(from: 0.7, to: 0.4, now: 4.1)
+        sound.volumeChanged(from: 0.3, to: 0.4, sameOutput: true, foreground: true, now: 4.2)
+        precondition(player.isMuted)
+        sound.adjustedVolume(from: 0.7, to: 0.8, now: 4.3)
+        precondition(!player.isMuted)
+        sound.toggleSound()
+        binding.cancel()
+        sound.setDefaultMuted(false)
+        precondition(player.isMuted && !sound.isMuted && !PlaybackSound(defaults: defaults).defaultMuted)
+    }
+
     static func main() async throws {
         verifyAspectModes()
+        verifyPlaybackSound()
+        print("PASS startup mute, temporary sound, volume changes, output route and foreground checks")
         WatchTimeTrackerSelfTest.verify()
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -180,10 +230,16 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         let app = AppModel(root: root)
         var returnedProgress: [LibraryEntry] = []
         let request = PlaybackRequest(detail: detail, onClose: { returnedProgress.append($0) })
-        let session = PlayerSession(request: request, app: app)
+        let suite = "hongguo.queue.sound.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let sound = PlaybackSound(defaults: defaults)
+        sound.setDefaultMuted(true)
+        let session = PlayerSession(request: request, app: app, sound: sound)
         session.start()
         try await until("initial item") { session.player?.currentItem != nil }
         let player = session.player as! AVQueuePlayer
+        precondition(player.isMuted)
         session.surfaceDisplayChanged(true)
         try await until("second item queued") { player.items().count == 2 }
         let first = player.currentItem!
@@ -231,6 +287,9 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         }
         NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: first)
         precondition(player.currentItem === second && player.rate == app.speed)
+        precondition(player.isMuted)
+        sound.toggleSound()
+        precondition(!player.isMuted)
         precondition(audioTap(player.currentItem) === nextTap)
         try await until("third item queued") { player.items().count == 2 }
         await player.seek(to: CMTime(seconds: 8.5, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
@@ -238,6 +297,7 @@ enum PublicEpisodeSource { struct Failure: Error {} }
             session.index == 2 && session.rendered && !session.buffering && player.currentTime().seconds > 0.1
         }
         precondition(DramaAPI.shared.requests == ["1", "2", "3"])
+        precondition(!player.isMuted && sound.defaultMuted)
         precondition(app.library.progress(for: detail.drama.id)?.episodeID == "3")
         session.stop()
         session.stop()
@@ -255,6 +315,10 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         pip.surfaceDisplayChanged(true)
         try await until("initial playback") { pip.rendered && pip.isPlaying }
         precondition(inline.items().count == 1)
+        precondition(inline.audiovisualBackgroundPlaybackPolicy == .automatic)
+        app.backgroundPlayback = true
+        pip.preferencesChanged()
+        precondition(inline.audiovisualBackgroundPlaybackPolicy == .continuesIfPossible)
         pip.setPictureInPicture(true)
         pip.surfaceDisplayChanged(false)
         try await until("PiP next stream") { inline.items().count == 2 }
@@ -269,6 +333,8 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         precondition(inline.items().count == 1 && inline.actionAtItemEnd == .pause)
         pip.setPictureInPicture(false)
         pip.stop()
+        precondition(inline.audiovisualBackgroundPlaybackPolicy == .automatic)
+        app.backgroundPlayback = false
         try await until("stream releases") { ProgressivePlayback.openStreams == 0 }
         print("PASS PiP queue with inline surface detached, no full-file preload, autoplay disabled")
 
@@ -358,6 +424,8 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         print("PASS missing queue advancement, disabling preloading and cancelled source request")
 
         DramaAPI.shared.cancelledID = nil
+        try await verifyPlaybackRetryAndTimer(detail: detail, root: root.appendingPathComponent("retry-timer"))
+        print("PASS timed retry, denial and cancellation, persistent timer and sleep priority over a queued next item")
         try await verifyWatchTime(detail: detail, root: root.appendingPathComponent("watch-time"))
         print("PASS timed preview at 2x, full player handoff, scrubbing, background audio and PiP")
         try await verifyFeedPlaybackHandoff(detail: detail, root: root.appendingPathComponent("feed"), movie: movie)
@@ -367,6 +435,8 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         try await verifyFeedAutoAdvance(detail: detail, root: root.appendingPathComponent("feed-auto"))
         print("PASS feed episode 2 advances once to episode 3 and stops on the finale after returning")
 
+        try await verifyEarlyNextEpisodePreload(detail: detail, root: root.appendingPathComponent("early-next"))
+        print("PASS early progressive next-episode preload, manual handoff, queue advance and toggle cleanup")
         try await verifyRecommendationPreload(detail: detail, root: root.appendingPathComponent("recommendation"))
         print("PASS preloading, duplicate/in-flight handoff, quality, account and episode isolation")
         try await verifyRecentPreviews(detail: detail, root: root.appendingPathComponent("recent"))
@@ -374,10 +444,200 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         try await verifyPreviewNavigation(detail: detail, root: root.appendingPathComponent("navigation"))
         print("PASS feed navigation, media release, history removal and non-recommendation resume")
 
+        try await verifySeasonAdvance(root: root.appendingPathComponent("seasons"))
+        print("PASS sequential seasons, progress isolation, timer/PiP continuity, disabled autoplay and stale results")
+
         verifyLandscapeGestureRules()
         print("PASS landscape gesture rules, settings persistence and system status helpers")
         verifyPortraitEpisodeDirection()
         print("PASS portrait episode swipe distance, direction and flick thresholds")
+    }
+
+    private static func verifySeasonAdvance(root: URL) async throws {
+        let app = AppModel(root: root)
+        app.preloadNext = false
+        let current = DramaDetail(drama: Drama(id: "82", title: "测试第二季", coverURL: "", summary: "", episodeCount: 2),
+                                  episodes: [Episode(id: "821", index: 1, title: ""), Episode(id: "822", index: 2, title: "")])
+        let next = DramaDetail(drama: Drama(id: "83", title: "测试第三季", coverURL: "", summary: "", episodeCount: 1),
+                               episodes: [Episode(id: "831", index: 1, title: "")])
+        let api = DramaAPI.shared
+        defer { api.relatedWorks = [:]; api.previewDetail = nil }
+        api.previewDetail = next
+        api.relatedWorks["82"] = [RelatedWork(drama: next.drama, season: "第三季", upcoming: false, seasonNumber: 3)]
+        app.library.record(drama: next.drama, episode: next.episodes[0], position: 2)
+        var returns: [LibraryEntry] = []
+        let request = PlaybackRequest(detail: current, index: 1, onClose: { returns.append($0) })
+        func startFinale() async throws -> PlayerSession {
+            let session = PlayerSession(request: request, app: app)
+            session.start()
+            try await until("season finale item") { session.player?.currentItem != nil }
+            session.surfaceDisplayChanged(true)
+            try await until("season finale playing") { session.rendered && session.isPlaying }
+            return session
+        }
+        let session = try await startFinale()
+        let player = session.player!
+        session.sleepTimer.setPresetMinutes(15)
+        let deadline = session.sleepTimer.mode
+        session.setPictureInPicture(true)
+        session.surfaceDisplayChanged(false)
+        await player.seek(to: CMTime(seconds: 8.5, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        try await until("third season starting") { session.detail.drama.id == "83" && session.isPlaying && session.rendered }
+        precondition(session.player === player && session.episode.id == "831" && player.currentTime().seconds >= 1.9)
+        precondition(session.sleepTimer.mode == deadline && app.progress(for: "82")?.completed == true)
+        precondition(app.progress(for: "83")?.episodeID == "831")
+        session.stop()
+        precondition(returns.count == 1 && returns.first?.id == "82" && returns.first?.completed == true)
+
+        app.autoNext = false
+        let disabled = try await startFinale()
+        NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: disabled.player!.currentItem)
+        try await until("disabled autoplay") { disabled.endMessage?.contains("详情页") == true }
+        precondition(disabled.detail.drama.id == "82")
+        disabled.stop()
+        app.autoNext = true
+        let timer = try await startFinale()
+        timer.sleepTimer.setEndOfEpisode()
+        NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: timer.player!.currentItem)
+        try await until("sleep timer wins") { timer.endMessage?.contains("定时") == true }
+        precondition(timer.detail.drama.id == "82" && !timer.sleepTimer.isActive)
+        timer.stop()
+
+        app.seasonDelay = .milliseconds(350)
+        let stale = try await startFinale()
+        NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: stale.player!.currentItem)
+        try await until("pending season detail") { app.loadingSeason }
+        stale.go(to: 0)
+        try await until("manual selection overrides autoplay") { !app.loadingSeason && stale.rendered }
+        precondition(stale.episode.id == "821")
+        stale.stop()
+        let expired = try await startFinale()
+        expired.sleepTimer.setPresetMinutes(15)
+        NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: expired.player!.currentItem)
+        try await until("timer expires during season lookup") { app.loadingSeason }
+        expired.sleepTimer.refresh(now: Date().addingTimeInterval(901))
+        try await until("season lookup finishes after expiry") { !app.loadingSeason }
+        precondition(expired.detail.drama.id == "82" && expired.endMessage?.contains("定时") == true)
+        expired.stop()
+
+        let preview = FeedPreview(library: app.library)
+        var advanced = [String]()
+        let subscription = preview.seasonEnded.sink { finale in
+            api.previewDetail = next
+            preview.prepareNextSeason(after: finale, app: app) { advanced.append($0.drama.id) }
+        }
+        defer { subscription.cancel(); preview.stop() }
+        let resume = LibraryEntry(drama: current.drama, episodeID: "822", episodeIndex: 2, position: 7, updatedAt: Date())
+        for swipeAway in [true, false] {
+            api.previewDetail = current
+            preview.play(current.drama, resume: resume)
+            try await until("preview on season finale") { preview.player?.currentItem?.status == .readyToPlay }
+            preview.markRendered(for: preview.player!)
+            try await until("preview requests third season") { app.loadingSeason }
+            if swipeAway {
+                preview.resetFeed()
+                try await until("swipe cancels preview season switch") { !app.loadingSeason }
+                precondition(advanced.isEmpty)
+            } else {
+                try await until("preview advances to next season") { !advanced.isEmpty }
+                precondition(advanced == ["83"])
+                preview.stop()
+            }
+        }
+        api.relatedWorks["82"] = [RelatedWork(drama: next.drama, season: "第三季", upcoming: true, seasonNumber: 3)]
+        let upcoming = try await startFinale()
+        NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: upcoming.player!.currentItem)
+        try await until("upcoming season") { upcoming.endMessage?.contains("待上线") == true }
+        precondition(upcoming.detail.drama.id == "82")
+        upcoming.stop()
+        try await until("season media released") { MediaPreparer.shared.pins == 0 && ProgressivePlayback.openStreams == 0 }
+    }
+
+    private static func verifyPlaybackRetryAndTimer(detail: DramaDetail, root: URL) async throws {
+        let api = DramaAPI.shared
+        let app = AppModel(root: root)
+        app.preloadNext = false
+        let transient: [Error] = [MediaError.unavailable, MediaError.transport, MediaError.temporaryCDNFailure,
+                                  URLError(.timedOut), URLError(.networkConnectionLost)]
+        for failure in transient {
+            precondition((0...3).map { PlaybackRetry.delay(for: failure, attempt: $0) } == [3, 6, 12, nil])
+        }
+        let terminal: [Error] = [MediaError.requestRefused, MediaError.invalidMedia, MediaError.unsupported,
+                                 CancellationError(), URLError(.cancelled), DramaAPI.PlaybackRefusal(), PublicEpisodeSource.Failure()]
+        for failure in terminal { precondition(PlaybackRetry.delay(for: failure, attempt: 0) == nil) }
+
+        let session = PlayerSession(request: PlaybackRequest(detail: detail), app: app)
+        defer { session.stop(); api.failures = [] }
+        api.requests = []
+        session.start()
+        session.surfaceDisplayChanged(true)
+        try await until("timer playback") { session.rendered && session.isPlaying }
+        let player = session.player as! AVQueuePlayer
+        player.isMuted = true
+        session.sleepTimer.setPresetMinutes(15)
+        let deadline = session.sleepTimer.mode
+        api.failures = [MediaError.unavailable]
+        await player.seek(to: CMTime(seconds: 8.5, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        try await until("next source temporarily unavailable") { session.index == 1 && session.retrySeconds == 3 }
+        precondition(session.error != nil && api.requests == ["1", "2"])
+        try await until("automatic recovery") { session.isPlaying && session.rendered && session.error == nil }
+        precondition(session.retrySeconds == nil && api.requests == ["1", "2", "2"])
+        precondition(session.player === player && player.isMuted, "Recovery must preserve audio preferences")
+        precondition(session.sleepTimer.mode == deadline && session.sleepTimer.remainingSeconds < 900)
+
+        app.preloadNext = true
+        session.preferencesChanged()
+        try await until("prequeued finale") { player.items().count == 2 }
+        session.sleepTimer.setEndOfEpisode()
+        precondition(player.items().count == 1 && player.actionAtItemEnd == .pause)
+        await player.seek(to: CMTime(seconds: 8.5, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        try await until("timer at boundary") { !session.sleepTimer.isActive && session.endMessage?.contains("定时") == true }
+        precondition(session.index == 1 && player.rate == 0 && player.items().count == 1)
+
+        app.preloadNext = false
+        api.failures = [URLError(.timedOut), MediaError.requestRefused]
+        session.load(index: 0, startAt: 1)
+        try await until("retry pending before pause") { session.retrySeconds == 3 }
+        session.pause()
+        precondition(session.retrySeconds == nil && session.error != nil)
+        session.retry()
+        try await until("manual rejection") { session.error != nil && !session.preparing }
+        precondition(session.retrySeconds == nil)
+        api.failures = [MediaError.transport]
+        session.retry()
+        try await until("retry pending before switching") { session.retrySeconds == 3 }
+        session.load(index: 1)
+        try await until("new selection") { session.index == 1 && session.isPlaying && session.rendered }
+        precondition(session.retrySeconds == nil)
+
+        app.autoNext = false
+        session.setPictureInPicture(true)
+        session.surfaceDisplayChanged(false)
+        func interrupt() {
+            NotificationCenter.default.post(name: .AVPlayerItemFailedToPlayToEndTime, object: player.currentItem,
+                                            userInfo: [AVPlayerItemFailedToPlayToEndTimeErrorKey: URLError(.timedOut)])
+        }
+        player.pause()
+        try await until("system PiP pause") { !session.isPlaying && !session.buffering }
+        interrupt()
+        try await until("failure while PiP is paused") { session.error != nil }
+        precondition(session.retrySeconds == nil && player.rate == 0)
+        session.retry()
+        try await until("explicit PiP recovery") { session.isPlaying && session.rendered }
+        session.sleepTimer.setPresetMinutes(15)
+        interrupt()
+        try await until("retry while PiP is playing") { session.retrySeconds == 3 }
+        session.sleepTimer.refresh(now: Date().addingTimeInterval(901))
+        precondition(!session.sleepTimer.isActive && session.retrySeconds == nil && player.rate == 0)
+        precondition(session.endMessage?.contains("定时") == true)
+        session.setPictureInPicture(false)
+        let beforeStop = api.requests.count
+        api.failures = [MediaError.transport]
+        session.load(index: 0)
+        try await until("retry pending before closing") { session.retrySeconds == 3 }
+        session.stop()
+        precondition(session.retrySeconds == nil && api.requests.count == beforeStop + 1)
+        try await until("all retry resources released") { MediaPreparer.shared.pins == 0 && ProgressivePlayback.openStreams == 0 }
     }
 
     private static func verifyWatchTime(detail: DramaDetail, root: URL) async throws {
@@ -432,6 +692,92 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         try await Task.sleep(for: .milliseconds(150))
         session.stop()
         precondition(store.total == paused)
+    }
+
+    private static func verifyEarlyNextEpisodePreload(detail: DramaDetail, root: URL) async throws {
+        let api = DramaAPI.shared
+        let app = AppModel(root: root)
+        let downloadsBefore = MediaPreparer.shared.downloads
+        ProgressivePlayback.initialProgress = 0.2
+        ProgressivePlayback.openedEpisodeIDs = []
+        ProgressivePlayback.warmPositions = []
+        api.requests = []
+        defer {
+            ProgressivePlayback.initialProgress = 1
+            ProgressivePlayback.openedEpisodeIDs = []
+            ProgressivePlayback.warmPositions = []
+        }
+
+        // 1. Progressive playback with autoNext disabled still warms episode 2 early without full-file download or auto-queueing.
+        app.autoNext = false
+        app.preloadNext = true
+        // Use a creator catalogue to exercise both the foreground source and the next-item lookup.
+        api.albumRequests = []
+        let album = DramaDetail(drama: detail.drama, episodes: detail.episodes.map {
+            Episode(id: $0.id, index: $0.index, title: $0.title, isAlbumEpisode: true)
+        })
+        let manual = PlayerSession(request: PlaybackRequest(detail: album), app: app)
+        manual.start()
+        try await until("manual session player") { manual.player?.currentItem != nil }
+        let manualQueue = manual.player as! AVQueuePlayer
+        manual.surfaceDisplayChanged(true)
+        try await until("episode 2 progressively warmed") {
+            manual.rendered && manual.isPlaying && ProgressivePlayback.openedEpisodeIDs == ["1", "2"]
+                && ProgressivePlayback.warmPositions == [0]
+        }
+        precondition(manualQueue.items().count == 1, "Must not enqueue into AVQueuePlayer when autoNext is off")
+        precondition(api.requests == ["1", "2"])
+        precondition(MediaPreparer.shared.downloads == downloadsBefore)
+        precondition(ProgressivePlayback.openStreams == 2)
+
+        // Manual swipe reuses the warmed stream directly without refetching or reopening episode 2.
+        manual.load(index: 1)
+        try await until("episode 2 playing and episode 3 warming") {
+            manual.index == 1 && manual.rendered && manual.isPlaying && ProgressivePlayback.openedEpisodeIDs == ["1", "2", "3"]
+        }
+        precondition(api.requests == ["1", "2", "3"] && api.albumRequests == api.requests)
+        precondition(MediaPreparer.shared.downloads == downloadsBefore)
+
+        // Turning off preloadNext cancels and releases the pre-warmed next stream immediately.
+        app.preloadNext = false
+        manual.preferencesChanged()
+        try await until("disabled preload closes warm stream") { ProgressivePlayback.openStreams == 1 }
+        manual.stop()
+        try await until("manual streams released") { ProgressivePlayback.openStreams == 0 && MediaPreparer.shared.pins == 0 }
+
+        // 2. With autoNext enabled during progressive playback, episode 2 enqueues near the end,
+        //    transfers cleanly on manual load even after enqueueing, and advances seamlessly to episode 3.
+        ProgressivePlayback.openedEpisodeIDs = []
+        ProgressivePlayback.warmPositions = []
+        api.requests = []
+        app.autoNext = true
+        app.preloadNext = true
+        let auto = PlayerSession(request: PlaybackRequest(detail: detail), app: app)
+        auto.start()
+        try await until("auto session player") { auto.player?.currentItem != nil }
+        let autoQueue = auto.player as! AVQueuePlayer
+        auto.surfaceDisplayChanged(true)
+        try await until("progressive next item queued") { auto.rendered && auto.isPlaying && autoQueue.items().count == 2 }
+        precondition(audioTap(autoQueue.currentItem) !== audioTap(autoQueue.items()[1]))
+        precondition(api.requests == ["1", "2"] && ProgressivePlayback.openedEpisodeIDs == ["1", "2"])
+        precondition(MediaPreparer.shared.downloads == downloadsBefore)
+
+        // Manual switch to an already-queued progressive episode transfers the stream without duplicate lookup.
+        auto.load(index: 1)
+        try await until("episode 2 active and episode 3 queued") {
+            auto.index == 1 && auto.rendered && auto.isPlaying && autoQueue.items().count == 2
+        }
+        precondition(api.requests == ["1", "2", "3"] && ProgressivePlayback.openedEpisodeIDs == ["1", "2", "3"])
+        precondition(MediaPreparer.shared.downloads == downloadsBefore)
+
+        await autoQueue.seek(to: CMTime(seconds: 8.5, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        try await until("seamless progressive advance to episode 3") {
+            auto.index == 2 && auto.rendered && auto.isPlaying && autoQueue.currentTime().seconds > 0.1
+        }
+        precondition(api.requests == ["1", "2", "3"] && ProgressivePlayback.openedEpisodeIDs == ["1", "2", "3"])
+        precondition(MediaPreparer.shared.downloads == downloadsBefore)
+        auto.stop()
+        try await until("auto streams released") { ProgressivePlayback.openStreams == 0 && MediaPreparer.shared.pins == 0 }
     }
 
     private static func verifyRecommendationPreload(detail: DramaDetail, root: URL) async throws {
@@ -651,7 +997,12 @@ enum PublicEpisodeSource { struct Failure: Error {} }
     private static func verifyFeedAutoAdvance(detail: DramaDetail, root: URL) async throws {
         DramaAPI.shared.previewDetail = detail
         let app = AppModel(root: root)
-        let preview = FeedPreview(library: app.library)
+        let suite = "hongguo.feed.sound.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let sound = PlaybackSound(defaults: defaults)
+        sound.setDefaultMuted(true)
+        let preview = FeedPreview(library: app.library, sound: sound)
         var advances: [(detail: DramaDetail, completed: LibraryEntry)] = []
         let subscription = preview.autoAdvance.sink { advances.append($0) }
         defer { subscription.cancel(); preview.stop(); DramaAPI.shared.previewDetail = nil }
@@ -659,6 +1010,9 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         let resume = LibraryEntry(drama: detail.drama, episodeID: "2", episodeIndex: 2, position: 8, updatedAt: Date())
         preview.play(detail.drama, resume: resume)
         try await until("feed preview ready") { preview.player?.currentItem?.status == .readyToPlay }
+        precondition(preview.player!.isMuted)
+        sound.toggleSound()
+        precondition(!preview.player!.isMuted)
         let second = preview.player!.currentItem!
         preview.markRendered(for: preview.player!)
         try await until("natural preview completion") { !advances.isEmpty }
@@ -672,15 +1026,20 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         app.playbackQuality = PlaybackQuality.normalize(UserDefaults.standard.string(forKey: "playbackQuality"))
         let handoff = preview.makeHandoff(for: series, episodeID: series.episodes[next].id, quality: app.playbackQuality)
         let request = PlaybackRequest(detail: series, index: next, feedHandoff: handoff)
-        let session = PlayerSession(request: request, app: app)
+        let session = PlayerSession(request: request, app: app, sound: sound)
         session.start()
         try await until("next episode loaded") { session.player?.currentItem?.status == .readyToPlay }
         session.surfaceDisplayChanged(true)
         try await until("next episode playing") { session.rendered && session.isPlaying }
         let third = session.player!
+        precondition(!third.isMuted)
+        sound.toggleSound()
+        precondition(third.isMuted)
         session.stop()
         preview.play(detail.drama, resume: app.library.progress(for: detail.drama.id))
-        precondition(preview.player === third && preview.episodeID == "3")
+        precondition(preview.player === third && preview.episodeID == "3" && third.isMuted)
+        sound.toggleSound()
+        precondition(!third.isMuted)
         preview.markRendered(for: third)
         await third.seek(to: CMTime(seconds: 8.5, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
         try await until("finale ends on feed") { preview.ended }

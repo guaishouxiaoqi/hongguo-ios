@@ -47,7 +47,7 @@ struct AccountView: View {
         } message: { Text("此操作会删除这台设备的账号登录资料和该账号的片单缓存。本机收藏、历史与预约会保留。") }
         .task { if account.hasCredentials && !account.authenticated { await account.verify() } }
         .onDisappear { webLogin.cancel() }
-        .refreshable { if account.authenticated { await account.refresh() } else { await account.verify() } }
+        .refreshable { if account.authenticated { await account.refresh(reloadFavoriteCounts: true) } else { await account.verify() } }
     }
 
     /// Profile, counters and lists fill the page; wide screens place profile on the left and lists on the right.
@@ -111,7 +111,7 @@ struct AccountView: View {
 
     private var accountMenu: some View {
         Menu {
-            Button("刷新账号数据", systemImage: "arrow.clockwise") { Task { await account.refresh() } }.disabled(account.busy)
+            Button("刷新账号数据", systemImage: "arrow.clockwise") { Task { await account.refresh(reloadFavoriteCounts: true) } }.disabled(account.busy)
             Toggle("同步此后观看进度", systemImage: "arrow.triangle.2.circlepath", isOn: $account.progressUploadsEnabled)
             Button("重新验证账号", systemImage: "checkmark.shield") { Task { await account.verify() } }.disabled(account.busy)
             Button("导入本人的登录态", systemImage: "key.horizontal") { showImport = true }.disabled(account.busy || account.localReadFailed)
@@ -188,6 +188,7 @@ struct AccountPosterLists: View {
     @EnvironmentObject private var library: LibraryStore
     @ObservedObject private var account = AccountService.shared
     @State private var selected: Int
+    @State private var folder: FavoriteFolderSelection?
     @State private var opening: PosterTarget?
     @State private var reservationChange: ReservationChange?
 
@@ -204,9 +205,10 @@ struct AccountPosterLists: View {
             }
             let section = fixedSection ?? selected
             if section == 0 {
-                let favorites = model.visibleFavorites
-                if favorites.isEmpty { empty("暂无收藏的剧集") }
-                else { posterGrid(favorites.map { ($0.drama, $0.progressLabel, $0.episodeID.isEmpty ? nil : $0, true) }) }
+                FavoriteFolderShelf(entries: model.visibleFavorites, selection: $folder) { favorites in
+                    if favorites.isEmpty { empty("暂无收藏的剧集") }
+                    else { posterGrid(favorites.map { ($0.drama, $0.progressLabel, $0.episodeID.isEmpty ? nil : $0, true) }) }
+                }
             } else if section == 1 {
                 if account.history.isEmpty { empty("暂无已读取的账户历史") }
                 else { posterGrid(account.history.map { ($0.drama, "第 \($0.episodeIndex) 集 · \(Int($0.position) / 60):\(String(format: "%02d", Int($0.position) % 60))", $0, true) }) }
@@ -241,6 +243,7 @@ struct AccountPosterLists: View {
                 }
             }
         }
+        .onChange(of: folder?.current(in: account)?.id) { if $0 == nil { folder = nil } }
         .navigationDestination(forItem: $opening) { DetailView(drama: $0.drama, resume: $0.resume) }
         .reservationConfirmation($reservationChange, account: account)
     }

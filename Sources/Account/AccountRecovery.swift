@@ -66,6 +66,26 @@ enum AccountRecovery {
         }
     }
 
+    /// True only for a request timeout (NSURLErrorTimedOut, -1001). Timeouts are
+    /// usually transient slow responses, so the upload retries once silently
+    /// before surfacing the failure.
+    static func isTimedOut(_ error: Error) -> Bool {
+        (error as? URLError)?.code == .timedOut
+    }
+
+    /// Backoff before the next automatic upload attempt after a recoverable
+    /// network failure: 30s, 60s, then capped at 120s. `attempt` is the count
+    /// of consecutive recoverable failures (1-based). Returns nil when the
+    /// error is not recoverable, so no delayed retry is scheduled.
+    static func uploadRetryDelaySeconds(attempt: Int, error: Error) -> Int? {
+        guard canRetryAfterReconnect(error) else { return nil }
+        switch max(attempt, 1) {
+        case 1: return 30
+        case 2: return 60
+        default: return 120
+        }
+    }
+
     static func uploadFailureDetail(_ error: Error) -> String {
         if let network = error as? URLError {
             return "网络请求错误 \(network.code.rawValue)：\(network.localizedDescription)"

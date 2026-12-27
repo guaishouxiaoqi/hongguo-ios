@@ -29,6 +29,21 @@ struct AccountThrottleSelfTest {
             let actual = try throttle(json)
             try check(actual == expected, name)
         }
+        // Recoverable network failures get a delayed retry with backoff
+        // (30s, 60s, then capped at 120s); other errors do not.
+        let timeout = URLError(.timedOut)
+        let offline = URLError(.notConnectedToInternet)
+        let cancelled = URLError(.cancelled)
+        try check(AccountRecovery.isTimedOut(timeout), "timeout-is-timedout")
+        try check(!AccountRecovery.isTimedOut(offline), "offline-not-timedout")
+        try check(!AccountRecovery.isTimedOut(cancelled), "cancelled-not-timedout")
+        try check(AccountRecovery.canRetryAfterReconnect(timeout), "timeout-recoverable")
+        try check(AccountRecovery.uploadRetryDelaySeconds(attempt: 1, error: timeout) == 30, "backoff-1")
+        try check(AccountRecovery.uploadRetryDelaySeconds(attempt: 2, error: timeout) == 60, "backoff-2")
+        try check(AccountRecovery.uploadRetryDelaySeconds(attempt: 3, error: timeout) == 120, "backoff-3")
+        try check(AccountRecovery.uploadRetryDelaySeconds(attempt: 9, error: offline) == 120, "backoff-cap")
+        try check(AccountRecovery.uploadRetryDelaySeconds(attempt: 0, error: timeout) == 30, "backoff-zero-clamped")
+        try check(AccountRecovery.uploadRetryDelaySeconds(attempt: 1, error: cancelled) == nil, "backoff-cancelled-nil")
         print("PASS account-throttle")
     }
 }

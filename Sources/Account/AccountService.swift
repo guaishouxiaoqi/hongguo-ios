@@ -149,6 +149,10 @@ final class AccountService: ObservableObject {
     /// Server throttling (code 100) deadline; uploads wait until it passes.
     private var uploadCooldownUntil = Date.distantPast
     private var uploadCooldownTask: Task<Void,Never>?
+    /// Delayed retry after a recoverable network failure (timeout/offline/...).
+    /// Independent of the code-100 throttle cooldown above.
+    private var uploadRetryTask: Task<Void,Never>?
+    private var uploadFailureStreak = 0
     private var initialVerifyDone = false
     private var initialVerifyWaiters: [UUID: AsyncStream<Void>.Continuation] = [:]
     private var session: URLSession { AccountTransport.shared.session }
@@ -626,10 +630,18 @@ final class AccountService: ObservableObject {
                         "progress_rate":String(Double(entry.positionMS) / Double(max(1,entry.durationMS))),
                         "player_cumulative_total_duration":entry.positionMS]
                     self.lastUpload = Date()
-                    _ = try await self.appJSON(candidate, path:"/reading/bookapi/read_progress/upload/v1/", body:ProtocolJSON.data(["books":[record],"write_mode":1]))
+                    do {
+                        _ = try await self.appJSON(candidate, path:"/reading/bookapi/read_progress/upload/v1/", body:ProtocolJSON.data(["books":[record],"write_mode":1]), timeoutInterval: 20)
+                    } catch let firstError where AccountRecovery.isTimedOut(firstError) {
+                        // A timeout is usually a transient slow response: retry
+                        // once silently in this same attempt before surfacing it.
+                        guard !Task.isCancelled, ticket == self.generation, epoch == self.uploadEpoch else { throw firstError }
+                        _ = try await self.appJSON(candidate, path:"/reading/bookapi/read_progress/upload/v1/", body:ProtocolJSON.data(["books":[record],"write_mode":1]), timeoutInterval: 20)
+                    }
                     guard ticket == self.generation, epoch == self.uploadEpoch, self.authenticated else { return }
                     if self.pendingProgress[entry.drama.id]?.revision == entry.revision { self.pendingProgress.removeValue(forKey: entry.drama.id) }
                     self.lastSyncAt = Date()
+                    self.uploadFailureStreak = 0
                     try self.persist()
                 } catch {
                     failed = true
@@ -642,9 +654,11 @@ final class AccountService: ObservableObject {
                             self.scheduleCooldownRetry()
                         } else {
                             let detail = AccountRecovery.uploadFailureDetail(error)
-                            let retry = AccountRecovery.canRetryAfterReconnect(error)
-                                ? "网络恢复后会自动重试" : "下次播放或重新打开应用时会重试"
+                            self.uploadFailureStreak += 1
+                            let delay = AccountRecovery.uploadRetryDelaySeconds(attempt: self.uploadFailureStreak, error: error)
+                            let retry = delay.map { "约 \($0) 秒后自动重试" } ?? "下次播放或重新打开应用时会重试"
                             self.message = "云端进度同步失败：\(detail)。进度仍保存在本机；\(retry)。"
+                            if let delay { self.scheduleRetryAfterFailure(delaySeconds: delay) }
                         }
                     }
                     return
@@ -667,8 +681,27 @@ final class AccountService: ObservableObject {
             self.scheduleUploads(force: true)
         }
     }
+    /// Retries pending uploads after a recoverable network failure, with
+    /// backoff (30s, 60s, then 120s). A timeout does not change the network
+    /// path, so this timer — not NWPathMonitor — is what makes the retry
+    /// actually happen. Yields to the code-100 throttle cooldown if one is
+    /// active when the timer fires (scheduleUploads defers to it).
+    private func scheduleRetryAfterFailure(delaySeconds: Int) {
+        guard uploadRetryTask == nil else { return }
+        let ticket = generation
+        let delay = delaySeconds
+        uploadRetryTask = Task { [weak self] in
+            guard let self else { return }
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            self.uploadRetryTask = nil
+            guard ticket == self.generation, self.authenticated, self.progressUploadsEnabled,
+                  !self.pendingProgress.isEmpty else { return }
+            self.scheduleUploads(force: true)
+        }
+    }
     private func cancelUploads(keepForce: Bool = false) {
         uploadEpoch = UUID(); uploadTask?.cancel(); uploadTask = nil; uploadWaiting = false
+        uploadRetryTask?.cancel(); uploadRetryTask = nil; uploadFailureStreak = 0
         if !keepForce { forceUploadPending = false }
     }
     func isReserved(_ id: String) -> Bool { reservations.contains { $0.matches(id) } }
@@ -863,7 +896,7 @@ final class AccountService: ObservableObject {
         try await appJSON(candidate, path: write.path, body: write.body, gzip: write.gzip)
     }
 
-    private func appJSON(_ candidate: AccountCredentials, path: String, params: [String:String] = [:], body plainBody: Data? = nil, gzip: Bool = false) async throws -> ([String:Any], HTTPURLResponse) {
+    private func appJSON(_ candidate: AccountCredentials, path: String, params: [String:String] = [:], body plainBody: Data? = nil, gzip: Bool = false, timeoutInterval: TimeInterval? = nil) async throws -> ([String:Any], HTTPURLResponse) {
         let body = gzip ? try plainBody.map(HGCrypto.gzip) : plainBody
         let ticket = generation
         try Task.checkCancellation()
@@ -876,6 +909,7 @@ final class AccountService: ObservableObject {
         try Task.checkCancellation()
         guard ticket == generation, credentials?.cookie == candidate.cookie else { throw CancellationError() }
         var request = URLRequest(url: signed.url); request.httpShouldHandleCookies = false
+        if let timeoutInterval { request.timeoutInterval = timeoutInterval }
         request.httpMethod = body == nil ? "GET" : "POST"; request.httpBody = body
         for (key,value) in signed.headers { request.setValue(value, forHTTPHeaderField: key) }
         request.setValue(body == nil

@@ -405,7 +405,8 @@ final class PlayerSession: ObservableObject {
                             // A Range refusal can be tied to a stale signed media URL. Resolve one fresh
                             // track instead of retrying the same URL or downloading the whole episode.
                             try Task.checkCancellation()
-                            track = try await DramaAPI.shared.track(episodeID: nextEpisode.id, seriesID: seriesID, quality: requestedQuality)
+                            track = try await DramaAPI.shared.track(episodeID: nextEpisode.id, seriesID: seriesID, quality: requestedQuality,
+                                                                   isAlbumEpisode: nextEpisode.isAlbumEpisode)
                             try Task.checkCancellation()
                             stream = try await ProgressivePlayback.open(track: track, episodeID: nextEpisode.id, progress: reportProgress)
                         }

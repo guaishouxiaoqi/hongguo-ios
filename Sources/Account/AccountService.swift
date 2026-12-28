@@ -106,8 +106,12 @@ final class AccountService: ObservableObject {
     @Published private(set) var authenticated = false
     @Published private(set) var busy = false
     @Published private(set) var message: String?
-    @Published private(set) var favorites: [Drama] = []
+    @Published private(set) var favorites: [Drama] = [] {
+        didSet { favoriteIDs = Set(favorites.map(\.id)) }
+    }
     @Published private var folderCache = FavoriteFolderCache()
+    /// O(1) membership index for `favorites`, kept in sync by its didSet.
+    private var favoriteIDs = Set<String>()
     var favoriteFolders: [FavoriteFolder] { authenticated ? folderCache.folders : [] }
     var foldersUnavailable: Bool { authenticated && folderCache.unavailable }
     @Published private(set) var history: [LibraryEntry] = []
@@ -153,6 +157,11 @@ final class AccountService: ObservableObject {
     /// Independent of the code-100 throttle cooldown above.
     private var uploadRetryTask: Task<Void,Never>?
     private var uploadFailureStreak = 0
+    /// Last full-snapshot persist triggered by playback observation. The
+    /// snapshot is JSON-encoded, AES-GCM sealed and written atomically, so
+    /// doing it on every ~5s playback tick is wasteful; forced saves
+    /// (pause/end/background) always persist immediately.
+    private var lastProgressPersistAt = Date.distantPast
     private var initialVerifyDone = false
     private var initialVerifyWaiters: [UUID: AsyncStream<Void>.Continuation] = [:]
     private var session: URLSession { AccountTransport.shared.session }
@@ -376,6 +385,7 @@ final class AccountService: ObservableObject {
 
     func logout() {
         cancelUploads(); pendingProgress = [:]
+        lastProgressPersistAt = .distantPast
         AccountTransport.shared.cancelAndReset()
         generation = UUID(); credentials = nil; profileID = ""; nickname = ""; avatarURL = ""
         authenticated = false; busy = false; state = "未登录"
@@ -562,7 +572,7 @@ final class AccountService: ObservableObject {
         }
     }
 
-    func isFavorite(_ drama: Drama) -> Bool { favorites.contains { $0.id == drama.id } }
+    func isFavorite(_ drama: Drama) -> Bool { favoriteIDs.contains(drama.id) }
     func resumePendingUploads() { scheduleUploads(force: networkAvailable != false) }
     /// Called only for the current player after a displayed frame; never scans local history.
     func observePlayback(drama: Drama, episode: Episode, position: Double, duration: Double, token: UUID, force: Bool) {
@@ -575,7 +585,14 @@ final class AccountService: ObservableObject {
         if pendingProgress.count > 200, let oldest = pendingProgress.values.min(by: { $0.observedAtMS < $1.observedAtMS }) {
             pendingProgress.removeValue(forKey: oldest.drama.id)
         }
-        try? persist()
+        // Persist at most every 30s during playback (forced saves from
+        // pause/end/background always persist). In-memory pending progress
+        // is unaffected, and a successful upload persists immediately.
+        let now = Date()
+        if force || now.timeIntervalSince(lastProgressPersistAt) >= 30 {
+            lastProgressPersistAt = now
+            try? persist()
+        }
         scheduleUploads(force: force)
     }
     private func scheduleUploads(force: Bool) {
@@ -1174,6 +1191,7 @@ final class AccountService: ObservableObject {
     }
     private func expire() {
         cancelUploads(); pendingProgress = [:]
+        lastProgressPersistAt = .distantPast
         uploadCooldownUntil = .distantPast; uploadCooldownTask?.cancel(); uploadCooldownTask = nil
         generation = UUID(); AccountTransport.shared.cancelAndReset()
         credentials = nil; authenticated = false; busy = false; state = "登录已过期"

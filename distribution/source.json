@@ -3,24 +3,24 @@
   "message": "软件开源地址：https://github.com/guaishouxiaoqi/hongguo-ios，如在使用中遇到问题/建议需求，请提交issue，本仓库不提供签名功能，请自行使用签名安装",
   "identifier": "guaishouxiaoqi.hongguo-ios.source",
   "sourceURL": "https://raw.githubusercontent.com/guaishouxiaoqi/hongguo-ios/main/distribution/source.json",
-  "sourceicon": "https://raw.githubusercontent.com/guaishouxiaoqi/hongguo-ios/v0.2.3/distribution/icon.png",
+  "sourceicon": "https://raw.githubusercontent.com/guaishouxiaoqi/hongguo-ios/v0.2.3-build50/distribution/icon.png",
   "apps": [
     {
       "name": "有个果",
       "type": "1",
       "bundleIdentifier": "com.ooiua.hongguo.ios",
       "version": "0.2.3",
-      "build": 47,
+      "build": 50,
       "minimumOSVersion": "16.0",
-      "versionDate": "2026-12-27T05:49:26Z",
+      "versionDate": "2026-12-28T12:33:09Z",
       "versionDescription": "支持搜索和播放创作者合集，详情页可查看剧评分、标签和同制作方作品。\n片单新增「预约已上线」，首页画幅可单独设置，支持合并相同弹幕。\n支持自动跨季续播和播放失败倒计时重试，优化首页及下一集预加载。\n修复部分剧集无法起播、首页刷新空白、定时关闭和收藏状态异常的问题。\n未签名 IPA，需使用本人的证书签名后安装。",
       "lock": "0",
-      "downloadURL": "https://github.com/guaishouxiaoqi/hongguo-ios/releases/download/v0.2.3/Hongguo-iOS-0.2.3-unsigned.ipa",
+      "downloadURL": "https://github.com/guaishouxiaoqi/hongguo-ios/releases/download/v0.2.3-build50/Hongguo-iOS-0.2.3-unsigned.ipa",
       "isLanZouCloud": "0",
-      "iconURL": "https://raw.githubusercontent.com/guaishouxiaoqi/hongguo-ios/v0.2.3/distribution/icon.png",
+      "iconURL": "https://raw.githubusercontent.com/guaishouxiaoqi/hongguo-ios/v0.2.3-build50/distribution/icon.png",
       "tintColor": "E8463F",
-      "size": "5231385",
-      "sha256": "04266b0cee8a18bd4b6ac08a5b0b1f843751148f7691bca7c09f1093b02a96a1"
+      "size": "5238135",
+      "sha256": "70c4f107ff72d78c0da2f1e29f457e512d8f05c50f4a3a6e24e8a9ff8842ebe4"
     }
   ]
 }

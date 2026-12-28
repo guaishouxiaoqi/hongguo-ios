@@ -401,9 +401,11 @@ final class PlayerSession: ObservableObject {
                         let stream: ProgressivePlayback
                         do {
                             stream = try await ProgressivePlayback.open(track: track, episodeID: nextEpisode.id, progress: reportProgress)
-                        } catch MediaError.unavailable {
-                            // A Range refusal can be tied to a stale signed media URL. Resolve one fresh
-                            // track instead of retrying the same URL or downloading the whole episode.
+                        } catch let error as MediaError where error == .unavailable || error == .requestRefused {
+                            // A Range refusal can be tied to a stale signed media URL (404/408/410 map to
+                            // .unavailable, other 4xx and Retry-After map to .requestRefused). Resolve one
+                            // fresh track instead of retrying the same URL or downloading the whole episode.
+                            // Only one refresh: a genuine refusal still surfaces after the second failure.
                             try Task.checkCancellation()
                             track = try await DramaAPI.shared.track(episodeID: nextEpisode.id, seriesID: seriesID, quality: requestedQuality,
                                                                    isAlbumEpisode: nextEpisode.isAlbumEpisode)
@@ -1196,7 +1198,16 @@ final class PlayerSession: ObservableObject {
                 self.warmItem = item
                 self.warmDefinition = track.definition
                 self.syncQueuedNextItem()
-            } catch { }
+            } catch {
+                // A failed preload must not leave its (possibly expired) signed track cached:
+                // load() transfers warmSource on the next transition and would reuse the stale URL.
+                // Drop it so the transition resolves a fresh track instead. Only clear when this
+                // task is still the current preload for the same episode/quality.
+                if let self, !Task.isCancelled, self.playID == ticket,
+                   self.warmEpisodeID == next.id, self.warmQuality == quality {
+                    self.warmSource = nil
+                }
+            }
         }
     }
 

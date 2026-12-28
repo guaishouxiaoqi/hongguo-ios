@@ -397,24 +397,24 @@ enum PublicEpisodeSource { struct Failure: Error {} }
         ProgressivePlayback.openedEpisodes = []
         ProgressivePlayback.refusedEpisodeID = "2"
         ProgressivePlayback.refusedAttemptsRemaining = 100
-        let stuck = PlayerSession(request: PlaybackRequest(detail: detail), app: app)
-        stuck.start()
-        try await until("stuck source item") { stuck.player?.currentItem != nil }
-        let stuckPlayer = stuck.player as! AVQueuePlayer
-        stuck.surfaceDisplayChanged(true)
-        try await until("stuck source playing") { stuck.rendered && stuck.isPlaying }
-        let stuckEndedItem = stuckPlayer.currentItem!
-        NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: stuckEndedItem)
-        try await until("persistent refusal surfaces") { stuck.index == 1 && stuck.error != nil }
-        precondition(stuck.error == "此视频暂时无法播放。")
+        let stuckRefused = PlayerSession(request: PlaybackRequest(detail: detail), app: app)
+        stuckRefused.start()
+        try await until("stuckRefused source item") { stuckRefused.player?.currentItem != nil }
+        let stuckRefusedPlayer = stuckRefused.player as! AVQueuePlayer
+        stuckRefused.surfaceDisplayChanged(true)
+        try await until("stuckRefused source playing") { stuckRefused.rendered && stuckRefused.isPlaying }
+        let stuckRefusedEndedItem = stuckRefusedPlayer.currentItem!
+        NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: stuckRefusedEndedItem)
+        try await until("persistent refusal surfaces") { stuckRefused.index == 1 && stuckRefused.error != nil }
+        precondition(stuckRefused.error == "此视频暂时无法播放。")
         precondition(ProgressivePlayback.openedEpisodes == ["1", "2", "2"])
-        precondition(stuck.retrySeconds == nil)
+        precondition(stuckRefused.retrySeconds == nil)
         try await Task.sleep(nanoseconds: 700_000_000)
-        precondition(ProgressivePlayback.openedEpisodes == ["1", "2", "2"] && stuck.error != nil)
+        precondition(ProgressivePlayback.openedEpisodes == ["1", "2", "2"] && stuckRefused.error != nil)
         ProgressivePlayback.refusedEpisodeID = nil
         ProgressivePlayback.refusedAttemptsRemaining = 0
-        stuck.stop()
-        try await until("stuck stream releases") { ProgressivePlayback.openStreams == 0 && MediaPreparer.shared.pins == 0 }
+        stuckRefused.stop()
+        try await until("stuckRefused stream releases") { ProgressivePlayback.openStreams == 0 && MediaPreparer.shared.pins == 0 }
         print("PASS persistent refusal surfaces once without a retry loop")
 
         app.autoNext = true

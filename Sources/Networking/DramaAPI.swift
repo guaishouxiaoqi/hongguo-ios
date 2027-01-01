@@ -14,13 +14,20 @@ actor DramaAPI {
     static let shared = DramaAPI(playbackIdentityFile: PlaybackIdentityStore.applicationFile)
     static let detailBatchSize = 20
     static let playbackBudget: TimeInterval = 20
+    private static let emptyResponseMessage = "服务返回空响应，请稍后重试"
+    private static let apiHosts = [
+        "api5-normal-sinfonlinea.fqnovel.com",
+        "api5-normal-hl.fqnovel.com",
+        "api5-normal-lf.fqnovel.com"
+    ]
+    private struct EmptyAPIResponse: Error {}
     // A lookup and its child requests share a deadline even while this actor serves other episodes.
     @TaskLocal static var playbackDeadline: TimeInterval?
     private let session: URLSession
     private let delegate = ProtocolSessionDelegate()
     private let signer: ProtocolSigner
     private let upstreamVideoTab: UpstreamVideoTab
-    private let deviceID: String
+    private var deviceID: String
     private var nextRequestAt = Date.distantPast
     private var detailCache: [String: DramaDetail] = [:]
     private var detailExpiry: [String: Date] = [:]
@@ -53,9 +60,19 @@ actor DramaAPI {
         signer = resourceDirectory.map { ProtocolSigner(resourceDirectory: $0) } ?? .shared
         upstreamVideoTab = UpstreamVideoTab(resourceDirectory: resourceDirectory)
         playbackIdentityStore = playbackIdentityFile.map(PlaybackIdentityStore.init(file:))
+        deviceID = Self.makeDeviceID()
+    }
+
+    static func makeDeviceID() -> String {
         let bytes = HGCrypto.random(7)
         let value = bytes.reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
-        deviceID = String(1_000_000_000_000_000 + value % 9_000_000_000_000_000)
+        return String(1_000_000_000_000_000 + value % 9_000_000_000_000_000)
+    }
+
+    private func rotateDeviceID() {
+        var next = Self.makeDeviceID()
+        if next == deviceID { next = Self.makeDeviceID() }
+        deviceID = next
     }
 
     func home(feed: String, offset: Int, recentIDs: [String] = []) async throws -> DramaPage {
@@ -1127,30 +1144,49 @@ actor DramaAPI {
     }
 
     private func api(path: String, body: [String: Any]? = nil, extra: [[String]] = []) async throws -> [String: Any] {
-        try Task.checkCancellation()
-        let base: [[String]] = [["aid","8662"],["app_name","novelread"],["version_code","72232"],["version_name","7.2.2.32"],
-            ["channel","audit"],["device_platform","android"],["device_type","audit-windows"],["os_version","12"],
-            ["update_version_code","72232"],["device_id",deviceID],["iid","0"]]
         let bytes = try body.map { try ProtocolJSON.data($0) }
-        let signed = try await signer.signedRequest(baseURL: "https://api5-normal-sinfonlinea.fqnovel.com" + path,
-            query: base + extra, body: bytes, device: ["device_id":deviceID,"version_name":"7.2.2.32"])
-        var headers = signed.headers
-        headers["User-Agent"] = "hongguo-web/1.0"; headers["x-tt-store-region"] = "cn-sh"; headers["x-tt-store-region-src"] = "uid"
-        headers["passport-sdk-version"] = "5051452"; headers["sdk-version"] = "2"; headers["Accept"] = "application/json"
-        headers["Content-Type"] = "application/json; charset=utf-8"
-        let response = try await request(url: signed.url, body: bytes, headers: headers)
-        let code = ProtocolJSON.integer(response["code"] ?? response["Code"])
-        guard code == 0 else {
-            if [1003,401].contains(code) { throw HGError.message("内容服务要求重新验证，请稍后重试") }
-            if [110001,110002].contains(code) { throw HGError.message("内容服务暂时限制访问，请稍后重试") }
-            throw HGError.message("内容服务暂不可用（\(code)）")
+        var lastError: Error = HGError.message(Self.emptyResponseMessage)
+        for host in Self.apiHosts {
+            try Task.checkCancellation()
+            let base: [[String]] = [["aid","8662"],["app_name","novelread"],["version_code","72232"],["version_name","7.2.2.32"],
+                ["channel","audit"],["device_platform","android"],["device_type","audit-windows"],["os_version","12"],
+                ["update_version_code","72232"],["device_id",deviceID],["iid","0"]]
+            let signed = try await signer.signedRequest(baseURL: "https://" + host + path,
+                query: base + extra, body: bytes, device: ["device_id":deviceID,"version_name":"7.2.2.32"])
+            var headers = signed.headers
+            headers["User-Agent"] = "hongguo-web/1.0"; headers["x-tt-store-region"] = "cn-sh"; headers["x-tt-store-region-src"] = "uid"
+            headers["passport-sdk-version"] = "5051452"; headers["sdk-version"] = "2"; headers["Accept"] = "application/json"
+            headers["Content-Type"] = "application/json; charset=utf-8"
+            let response: [String: Any]
+            do {
+                response = try await requestJSON(url: signed.url, body: bytes, headers: headers)
+            } catch is EmptyAPIResponse {
+                rotateDeviceID()
+                lastError = HGError.message(Self.emptyResponseMessage)
+                continue
+            }
+            let code = ProtocolJSON.integer(response["code"] ?? response["Code"])
+            guard code == 0 else {
+                if [1003,401].contains(code) { throw HGError.message("内容服务要求重新验证，请稍后重试") }
+                if [110001,110002].contains(code) { throw HGError.message("内容服务暂时限制访问，请稍后重试") }
+                throw HGError.message("内容服务暂不可用（\(code)）")
+            }
+            return response
         }
-        return response
+        throw lastError
     }
 
     private func request(url: URL, body: Data?, headers: [String: String]) async throws -> [String: Any] {
+        do {
+            return try await requestJSON(url: url, body: body, headers: headers)
+        } catch is EmptyAPIResponse {
+            throw HGError.message(Self.emptyResponseMessage)
+        }
+    }
+
+    private func requestJSON(url: URL, body: Data?, headers: [String: String]) async throws -> [String: Any] {
         let data = try await fetch(url: url, body: body, headers: headers)
-        guard !data.isEmpty else { throw HGError.message("服务返回空响应，请稍后重试") }
+        guard !data.isEmpty else { throw EmptyAPIResponse() }
         if Self.playbackDeadline != nil { try Self.checkPlaybackBusinessRejection(data) }
         do { return try ProtocolJSON.object(data) } catch { throw HGError.message("服务数据格式发生变化，请稍后重试") }
     }

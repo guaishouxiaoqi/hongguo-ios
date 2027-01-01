@@ -30,6 +30,9 @@ jobs:
       - name: Run account and device-identity regressions
         run: bash scripts/test-account-rules.sh
 
+      - name: Run network and empty-response regressions
+        run: bash scripts/test-network.sh
+
       - name: Build and verify unsigned iPhone IPA
         run: bash scripts/build-unsigned.sh
 

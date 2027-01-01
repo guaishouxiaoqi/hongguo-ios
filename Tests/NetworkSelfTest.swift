@@ -57,6 +57,7 @@ import JavaScriptCore
         let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         let resources = root.appendingPathComponent("Sources/Networking")
         try await checkCatalogue(resources: resources)
+        try await checkEmptyAPIResponseRecovery(resources: resources)
         let fixtures = try JSONSerialization.jsonObject(with: Data(contentsOf: root.appendingPathComponent("Tests/Fixtures/SigningOracle.json"))) as! [[String: Any]]
         for fixture in fixtures {
             let timestamp = (fixture["timestamp"] as! NSNumber).int64Value
@@ -1269,4 +1270,148 @@ private func checkCatalogue(resources: URL) async throws {
     let ratings = try await api.homeRatings(for: ["910", "911", "912", "910", "913", "invalid"].map(drama))
     precondition(ratings == ["910": 9.4, "911": 0, "913": 0] && CatalogueFixture.requests.count == 24)
     print("PASS visible ratings in one batch, metadata, cache, exact series and score isolation")
+}
+
+private final class EmptyResponseFixture: URLProtocol, @unchecked Sendable {
+    struct RecordedRequest {
+        let host: String
+        let path: String
+        let deviceID: String
+    }
+    private static let lock = NSLock()
+    private static var entries: [RecordedRequest] = []
+    private static var responder: ((Int, URLRequest) -> (Int, Data))?
+
+    static var requests: [RecordedRequest] { lock.withLock { entries } }
+
+    static func reset(responder: @escaping (Int, URLRequest) -> (Int, Data)) {
+        lock.withLock {
+            entries = []
+            self.responder = responder
+        }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        let url = request.url!
+        let deviceID = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+            .queryItems?.first(where: { $0.name == "device_id" })?.value ?? ""
+        let (index, handler) = Self.lock.withLock { () -> (Int, (Int, URLRequest) -> (Int, Data)) in
+            Self.entries.append(RecordedRequest(host: url.host ?? "", path: url.path, deviceID: deviceID))
+            guard let responder = Self.responder else { fatalError("EmptyResponseFixture responder not set") }
+            return (Self.entries.count, responder)
+        }
+        let (status, data) = handler(index, request)
+        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if !data.isEmpty { client?.urlProtocol(self, didLoad: data) }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+private func checkEmptyAPIResponseRecovery(resources: URL) async throws {
+    func makeAPI() -> DramaAPI {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [EmptyResponseFixture.self]
+        return DramaAPI(resourceDirectory: resources, configuration: configuration)
+    }
+    func drama(_ id: String) -> Drama { Drama(id: id, title: "", coverURL: "", summary: "", episodeCount: 0) }
+    func validDetailJSON(id: String, vid: String, title: String = "恢复测试剧") -> Data {
+        Data("""
+        {"code":0,"data":{"\(id)":{"video_data":{"series_title":"\(title)","series_intro":"简介","episode_cnt":1,"series_status":0,"status":1,"video_list":[{"vid":"\(vid)","vid_index":1}]}}}}
+        """.utf8)
+    }
+    let primary = "api5-normal-sinfonlinea.fqnovel.com"
+    let hlHost = "api5-normal-hl.fqnovel.com"
+    let lfHost = "api5-normal-lf.fqnovel.com"
+
+    // 1. Single empty HTTP 200 rotates deviceID, falls back to hl, succeeds, and reuses the healthy deviceID.
+    EmptyResponseFixture.reset { attempt, _ in
+        switch attempt {
+        case 1: return (200, Data())
+        case 2: return (200, validDetailJSON(id: "7001", vid: "70011"))
+        case 3: return (200, validDetailJSON(id: "7002", vid: "70021", title: "后续请求剧"))
+        default: fatalError("Unexpected request \(attempt)")
+        }
+    }
+    let singleRecovery = makeAPI()
+    let recovered = try await singleRecovery.detail(drama: drama("7001"))
+    precondition(recovered.drama.title == "恢复测试剧" && recovered.episodes.map(\.id) == ["70011"])
+    let followup = try await singleRecovery.detail(drama: drama("7002"))
+    precondition(followup.drama.title == "后续请求剧" && followup.episodes.map(\.id) == ["70021"])
+    let r1 = EmptyResponseFixture.requests
+    precondition(r1.count == 3)
+    precondition(r1.map(\.host) == [primary, hlHost, primary])
+    precondition(!r1[0].deviceID.isEmpty && !r1[1].deviceID.isEmpty && r1[0].deviceID != r1[1].deviceID)
+    precondition(r1[2].deviceID == r1[1].deviceID)
+
+    // 2. Two empty HTTP 200 responses rotate deviceID twice and fall back through hl to lf.
+    EmptyResponseFixture.reset { attempt, _ in
+        switch attempt {
+        case 1, 2: return (200, Data())
+        case 3: return (200, validDetailJSON(id: "7003", vid: "70031"))
+        default: fatalError("Unexpected request \(attempt)")
+        }
+    }
+    let doubleRecovery = makeAPI()
+    let lfRecovered = try await doubleRecovery.detail(drama: drama("7003"))
+    precondition(lfRecovered.episodes.map(\.id) == ["70031"])
+    let r2 = EmptyResponseFixture.requests
+    precondition(r2.map(\.host) == [primary, hlHost, lfHost])
+    precondition(Set(r2.map(\.deviceID)).count == 3)
+
+    // 3. Persistent empty HTTP 200 across all hosts surfaces the empty-response message and rotates for next manual reload.
+    EmptyResponseFixture.reset { attempt, _ in
+        attempt <= 3 ? (200, Data()) : (200, validDetailJSON(id: "7004", vid: "70041"))
+    }
+    let persistentEmpty = makeAPI()
+    do {
+        _ = try await persistentEmpty.detail(drama: drama("7004"))
+        fatalError("Persistent empty HTTP 200 responses must throw")
+    } catch let error as HGError {
+        precondition(error.localizedDescription == "服务返回空响应，请稍后重试")
+    }
+    let afterReload = try await persistentEmpty.detail(drama: drama("7004"))
+    precondition(afterReload.episodes.map(\.id) == ["70041"])
+    let r3 = EmptyResponseFixture.requests
+    precondition(r3.map(\.host) == [primary, hlHost, lfHost, primary])
+    precondition(Set(r3.map(\.deviceID)).count == 4)
+
+    // 4. Business refusal stops immediately without retrying or rotating deviceID.
+    EmptyResponseFixture.reset { _, _ in (200, Data(#"{"code":110001}"#.utf8)) }
+    let refusalAPI = makeAPI()
+    do {
+        _ = try await refusalAPI.detail(drama: drama("7005"))
+        fatalError("Business refusal must not be retried")
+    } catch let error as HGError {
+        precondition(error.localizedDescription.contains("限制访问"))
+    }
+    precondition(EmptyResponseFixture.requests.count == 1)
+
+    // 5. HTTP error stops immediately without retrying or rotating deviceID.
+    EmptyResponseFixture.reset { _, _ in (500, Data()) }
+    let httpErrorAPI = makeAPI()
+    do {
+        _ = try await httpErrorAPI.detail(drama: drama("7006"))
+        fatalError("HTTP 500 must not be retried")
+    } catch let error as HGError {
+        precondition(error.localizedDescription.contains("HTTP 500"))
+    }
+    precondition(EmptyResponseFixture.requests.count == 1)
+
+    // 6. Cancelled task stops before sending any request.
+    EmptyResponseFixture.reset { _, _ in fatalError("Cancelled request must not hit network") }
+    let cancelAPI = makeAPI()
+    try await Task {
+        withUnsafeCurrentTask { $0?.cancel() }
+        do {
+            _ = try await cancelAPI.detail(drama: drama("7007"))
+            fatalError("Cancelled detail must throw CancellationError")
+        } catch is CancellationError {}
+    }.value
+    precondition(EmptyResponseFixture.requests.isEmpty)
+
+    print("PASS empty HTTP 200 rotation, multi-host fallback, exhaustion error and non-retryable stops")
 }

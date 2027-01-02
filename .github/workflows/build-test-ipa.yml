@@ -12,13 +12,18 @@ concurrency:
 
 jobs:
   build:
-    runs-on: xcode-27
+    runs-on: macos-26
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: main
+          ref: tmp/macos-26-build52
           fetch-depth: 0
+
+      - name: Print Xcode and SDK versions
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
 
       - name: Run playback regression tests
         shell: bash

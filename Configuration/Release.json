@@ -3,7 +3,7 @@
   "build": 52,
   "repository": "guaishouxiaoqi/hongguo-ios",
   "minimumOSVersion": "16.0",
-  "minimumBuildSDK": "27.1",
+  "minimumBuildSDK": "26.0",
   "releaseNotes": [
     "支持搜索和播放创作者合集，详情页可查看剧评分、标签和同制作方作品。",
     "片单新增「预约已上线」，首页画幅可单独设置，支持合并相同弹幕。",

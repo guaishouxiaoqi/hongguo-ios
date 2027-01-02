@@ -1320,6 +1320,13 @@ struct LibraryEpisodeSheet: View {
 }
 
 private struct EpisodeSelectionGrid: View {
+    private static let pageSize = 30
+    private struct PageItem: Identifiable {
+        let index: Int
+        let episode: Episode
+        var id: Episode.ID { episode.id }
+    }
+
     @ObservedObject var model: AppModel
     let detail: DramaDetail
     let selected: Int
@@ -1331,11 +1338,34 @@ private struct EpisodeSelectionGrid: View {
     let select: (Int) -> Void
     @ObservedObject private var account = AccountService.shared
     @State private var related: [RelatedWork] = []
+    @State private var pageIndex: Int
+
+    init(model: AppModel, detail: DramaDetail, selected: Int, inPlayer: Bool,
+         offlineOnly: Bool = false, transparentBackground: Bool = false, topPadding: CGFloat = 20,
+         selectSeason: @escaping (DramaDetail) -> Void, select: @escaping (Int) -> Void) {
+        self._model = ObservedObject(wrappedValue: model)
+        self.detail = detail
+        self.selected = selected
+        self.inPlayer = inPlayer
+        self.offlineOnly = offlineOnly
+        self.transparentBackground = transparentBackground
+        self.topPadding = topPadding
+        self.selectSeason = selectSeason
+        self.select = select
+        self._pageIndex = State(initialValue: Self.pageIndex(for: selected, total: detail.episodes.count))
+    }
 
     var body: some View {
         let colors = inPlayer ? AppTheme.immersive.colors(dark: true) : model.appearance
         let unselectedBackground = inPlayer ? Color.white.opacity(0.08) : colors.surface
         let baseline = model.followingEntry(for: detail.drama.id)?.baseline
+        let total = detail.episodes.count
+        let pageCount = Self.pageCount(for: total)
+        let activePage = pageCount > 0 ? min(max(pageIndex, 0), pageCount - 1) : 0
+        let currentPage = detail.episodes.indices.contains(selected) ? (selected / Self.pageSize) : nil
+        let start = activePage * Self.pageSize
+        let end = min(start + Self.pageSize, total)
+        let pageItems = start < end ? (start..<end).map { PageItem(index: $0, episode: detail.episodes[$0]) } : []
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 8) {
@@ -1352,17 +1382,13 @@ private struct EpisodeSelectionGrid: View {
                     FollowSeriesRow(model: model, detail: detail, colors: colors)
                         .id(account.historyOwner)
                 }
+                if pageCount > 1 {
+                    episodeRangeBar(pageCount: pageCount, activePage: activePage, currentPage: currentPage, colors: colors)
+                }
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 49), spacing: 10)], spacing: 12) {
-                    ForEach(Array(detail.episodes.enumerated()), id: \.element.id) { index, episode in
-                        let current = index == selected
-                        Button { select(index) } label: {
-                            Text("\(episode.index)").font(.subheadline.weight(.semibold))
-                                .frame(maxWidth: .infinity).frame(height: 48)
-                                .foregroundStyle(current ? Color.white : colors.ink)
-                                .background(current ? Color(hex: 0xC94426) : unselectedBackground, in: RoundedRectangle(cornerRadius: 11))
-                        }
-                        .buttonStyle(.plain)
-                        .episodeMarker(episode, newAfter: baseline, color: current ? .white : colors.accent)
+                    ForEach(pageItems) { item in
+                        episodeTile(index: item.index, episode: item.episode, colors: colors,
+                                    unselectedBackground: unselectedBackground, baseline: baseline)
                     }
                 }
             }
@@ -1371,9 +1397,119 @@ private struct EpisodeSelectionGrid: View {
             .padding(.bottom, 20)
         }
         .background(transparentBackground ? Color.clear : (inPlayer ? Color(hex: 0x171719) : colors.background))
+        .onChange(of: detail.drama.id) { _ in
+            pageIndex = Self.pageIndex(for: selected, total: detail.episodes.count)
+        }
+        .onChange(of: selected) { newSelected in
+            pageIndex = Self.pageIndex(for: newSelected, total: detail.episodes.count)
+        }
         .task(id: detail.drama.id) {
             if !offlineOnly { await loadRelatedWorks(for: detail.drama.id, into: $related) }
         }
+    }
+
+    private static func pageCount(for total: Int) -> Int {
+        guard total > 0 else { return 0 }
+        return (total + pageSize - 1) / pageSize
+    }
+
+    private static func pageIndex(for selected: Int, total: Int) -> Int {
+        guard total > 0, selected >= 0, selected < total else { return 0 }
+        return selected / pageSize
+    }
+
+    private func pageRangeLabel(for page: Int) -> String {
+        let start = page * Self.pageSize
+        let end = min(start + Self.pageSize, detail.episodes.count)
+        guard start < end else { return "" }
+        let first = detail.episodes[start].index
+        let last = detail.episodes[end - 1].index
+        return first == last ? "\(first)" : "\(first)–\(last)"
+    }
+
+    private func episodeRangeBar(pageCount: Int, activePage: Int, currentPage: Int?, colors: ThemeColors) -> some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(0..<pageCount, id: \.self) { page in
+                        episodeRangeChip(page: page, isActive: page == activePage,
+                                         containsCurrent: page == currentPage, colors: colors) {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                pageIndex = page
+                                proxy.scrollTo(page, anchor: .center)
+                            }
+                        }
+                        .id(page)
+                    }
+                }
+            }
+            .onAppear {
+                proxy.scrollTo(activePage, anchor: .center)
+            }
+            .onChange(of: detail.drama.id) { _ in
+                let target = Self.pageIndex(for: selected, total: detail.episodes.count)
+                proxy.scrollTo(target, anchor: .center)
+            }
+            .onChange(of: selected) { newSelected in
+                let target = Self.pageIndex(for: newSelected, total: detail.episodes.count)
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    proxy.scrollTo(target, anchor: .center)
+                }
+            }
+        }
+        .accessibilityIdentifier("player.episodes.pages")
+    }
+
+    private func episodeRangeChip(page: Int, isActive: Bool, containsCurrent: Bool,
+                                  colors: ThemeColors, action: @escaping () -> Void) -> some View {
+        let label = pageRangeLabel(for: page)
+        let background: Color = isActive
+            ? (inPlayer ? Color(hex: 0xC94426).opacity(0.24) : colors.accent.opacity(0.14))
+            : (inPlayer ? Color.white.opacity(0.08) : colors.surface)
+        let border: Color = isActive
+            ? (inPlayer ? Color(hex: 0xE15A3B).opacity(0.75) : colors.accent.opacity(0.65))
+            : Color.clear
+        let foreground: Color = isActive
+            ? (inPlayer ? Color.white : colors.accent)
+            : (inPlayer ? Color.white.opacity(0.72) : colors.muted)
+        let weight: Font.Weight = isActive ? .semibold : .medium
+        let dotColor: Color = inPlayer ? Color(hex: 0xE15A3B) : colors.accent
+        return Button(action: action) {
+            HStack(spacing: 5) {
+                if containsCurrent && !isActive {
+                    Circle().fill(dotColor).frame(width: 5, height: 5)
+                }
+                Text(label)
+                    .font(.caption.weight(weight).monospacedDigit())
+                    .lineLimit(1)
+            }
+            .foregroundStyle(foreground)
+            .padding(.horizontal, 12)
+            .frame(minHeight: 32)
+            .background(background, in: Capsule())
+            .overlay(Capsule().strokeBorder(border, lineWidth: 1))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(containsCurrent ? "第 \(label) 集，当前播放" : "第 \(label) 集")
+        .accessibilityAddTraits(isActive ? .isSelected : [])
+        .accessibilityIdentifier("player.episodes.page.\(page)")
+    }
+
+    private func episodeTile(index: Int, episode: Episode, colors: ThemeColors,
+                             unselectedBackground: Color, baseline: Int?) -> some View {
+        let current = index == selected
+        let foreground: Color = current ? Color.white : colors.ink
+        let background: Color = current ? Color(hex: 0xC94426) : unselectedBackground
+        let markerColor: Color = current ? Color.white : colors.accent
+        return Button { select(index) } label: {
+            Text("\(episode.index)").font(.subheadline.weight(.semibold))
+                .frame(maxWidth: .infinity).frame(height: 48)
+                .foregroundStyle(foreground)
+                .background(background, in: RoundedRectangle(cornerRadius: 11))
+        }
+        .buttonStyle(.plain)
+        .episodeMarker(episode, newAfter: baseline, color: markerColor)
     }
 }
 

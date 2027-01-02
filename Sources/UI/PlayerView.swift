@@ -1066,16 +1066,34 @@ struct PlayerScreen: View {
                     .accessibilityLabel("收起面板")
                     .accessibilityIdentifier("player.drawer.dismiss")
                     .transition(.opacity)
-                    menuContent(drawer)
-                        .frame(width: side ? menuWidth(geometry.size.width) : geometry.size.width,
-                               height: geometry.size.height * (side ? 1 : 0.75))
-                        .background(Color(hex: 0x18181C))
-                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                        .shadow(color: .black.opacity(0.3), radius: 18)
-                        .accessibilityAddTraits(.isModal)
-                        .accessibilityAction(.escape, dismissMenu)
-                        .transition(reduceMotion ? .opacity : .move(edge: side ? .trailing : .bottom))
-                        .zIndex(1)
+                    if drawer == .episodes {
+                        episodeDrawer(side: side)
+                            .frame(width: side ? menuWidth(geometry.size.width) : geometry.size.width,
+                                   height: geometry.size.height * (side ? 1 : 0.75))
+                            .background {
+                                PlayerDrawerShape(side: side)
+                                    .fill(Color(hex: 0x171719))
+                                    .ignoresSafeArea(.container, edges: side ? [.trailing, .bottom] : .bottom)
+                                    .shadow(color: .black.opacity(0.3), radius: 18)
+                                    .allowsHitTesting(false)
+                                    .accessibilityHidden(true)
+                            }
+                            .accessibilityAddTraits(.isModal)
+                            .accessibilityAction(.escape, dismissMenu)
+                            .transition(reduceMotion ? .opacity : .move(edge: side ? .trailing : .bottom))
+                            .zIndex(1)
+                    } else {
+                        menuContent(drawer)
+                            .frame(width: side ? menuWidth(geometry.size.width) : geometry.size.width,
+                                   height: geometry.size.height * (side ? 1 : 0.75))
+                            .background(Color(hex: 0x18181C))
+                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .shadow(color: .black.opacity(0.3), radius: 18)
+                            .accessibilityAddTraits(.isModal)
+                            .accessibilityAction(.escape, dismissMenu)
+                            .transition(reduceMotion ? .opacity : .move(edge: side ? .trailing : .bottom))
+                            .zIndex(1)
+                    }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
@@ -1094,10 +1112,17 @@ struct PlayerScreen: View {
         model.play(pendingSeason.detail)
     }
 
-    private var episodeSheet: some View {
-        NavigationStack {
+    // Custom header avoids UINavigationBar trailing clipping/offset inside the landscape overlay on iOS 26/27.
+    private func episodeDrawer(side: Bool) -> some View {
+        VStack(spacing: 0) {
+            episodeSheetHeader(side: side)
+            Rectangle()
+                .fill(Color.white.opacity(0.08))
+                .frame(height: 0.5)
+                .allowsHitTesting(false)
             EpisodeSelectionGrid(model: model, detail: session.detail, selected: session.index,
-                                 inPlayer: true, offlineOnly: session.offlineOnly, selectSeason: { detail in
+                                 inPlayer: true, offlineOnly: session.offlineOnly,
+                                 transparentBackground: true, topPadding: side ? 14 : 18, selectSeason: { detail in
                 pendingSeason = SeasonPlayback(detail: detail, owner: account.playbackToken)
                 dismissMenu()
             }) { index in
@@ -1105,10 +1130,49 @@ struct PlayerScreen: View {
                 if index != session.index { session.go(to: index) }
                 else if session.error != nil { session.retry() }
             }
-            .navigationTitle(session.detail.episodeCountLabel("全部"))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成", action: dismissMenu) } }
-        }.presentationDetents([.medium, .large]).presentationDragIndicator(.visible).preferredColorScheme(.dark)
+        }
+    }
+
+    private func episodeSheetHeader(side: Bool) -> some View {
+        ZStack {
+            Text(session.detail.episodeCountLabel("全部"))
+                .font(.headline.weight(.semibold))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .padding(.horizontal, 88)
+                .accessibilityAddTraits(.isHeader)
+            HStack {
+                Spacer(minLength: 0)
+                Button(action: dismissMenu) {
+                    Text("完成")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 32)
+                        .background(Color.white.opacity(0.12), in: Capsule())
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("完成")
+                .accessibilityIdentifier("player.episodes.done")
+            }
+            .padding(.trailing, 20)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: side ? 48 : 54)
+        .padding(.top, side ? 4 : 6)
+    }
+
+    private var episodeSheet: some View {
+        episodeDrawer(side: false)
+            .background(Color(hex: 0x171719).ignoresSafeArea())
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+            .preferredColorScheme(.dark)
     }
 
     private func commentsPanel(side: Bool) -> some View {
@@ -1178,6 +1242,16 @@ struct PlayerScreen: View {
 private struct SeasonPlayback {
     let detail: DramaDetail
     let owner: UUID
+}
+
+/// Rounds only the edges facing the video so the drawer background can extend cleanly into trailing/bottom safe areas.
+private struct PlayerDrawerShape: Shape {
+    let side: Bool
+    func path(in rect: CGRect) -> Path {
+        Path(UIBezierPath(roundedRect: rect,
+                          byRoundingCorners: side ? [.topLeft, .bottomLeft] : [.topLeft, .topRight],
+                          cornerRadii: CGSize(width: 20, height: 20)).cgPath)
+    }
 }
 
 /// Both library channels can open a picker without starting the player or touching watch progress.
@@ -1251,6 +1325,8 @@ private struct EpisodeSelectionGrid: View {
     let selected: Int
     let inPlayer: Bool
     var offlineOnly = false
+    var transparentBackground = false
+    var topPadding: CGFloat = 20
     let selectSeason: (DramaDetail) -> Void
     let select: (Int) -> Void
     @ObservedObject private var account = AccountService.shared
@@ -1290,9 +1366,11 @@ private struct EpisodeSelectionGrid: View {
                     }
                 }
             }
-            .padding(20)
+            .padding(.horizontal, 20)
+            .padding(.top, topPadding)
+            .padding(.bottom, 20)
         }
-        .background(inPlayer ? Color(hex: 0x171719) : colors.background)
+        .background(transparentBackground ? Color.clear : (inPlayer ? Color(hex: 0x171719) : colors.background))
         .task(id: detail.drama.id) {
             if !offlineOnly { await loadRelatedWorks(for: detail.drama.id, into: $related) }
         }
